@@ -97,6 +97,13 @@
 ;     Kickstart version and system patches
 ; ===========================================================================
 
+; Registers (checked in the compiler source AmiBlitz3.ab3, 2026-11-12):
+;   Before a library function call inside an expression the compiler saves
+;   the data registers that hold intermediate results itself (savem in
+;   libfunction: MOVEM.L of d0 .. d(regnum-1)); statements are called with
+;   no live registers. So the commands may change D0-D7 and A0-A3 freely.
+;   A4 (local variables) and A5 (global variables) must be kept, A6 is kept
+;   as well to be safe (like chunkylib, which saves A4-A6 when it uses them).
 !libheader{#nchunkylib,0,0,finit,0}
 
 !acommand{#long}
@@ -109,7 +116,13 @@
 !args{#word,#word,#long,#word,#word}
 !libs
 !subs{do_nchunkyblit,0,0}
-!name{"NChunkyBlit","ShapeWidth, ShapeHeight, ShapeAddress, X, Y"}
+!args{#word,#word,#long,#word,#word,#word}
+!libs
+!subs{do_nchunkyblitcol,0,0}
+!args{#word,#word,#long,#word,#word,#word,#word}
+!libs
+!subs{do_nchunkyblitcol2,0,0}
+!name{"NChunkyBlit","ShapeWidth, ShapeHeight, ShapeAddress, X, Y [,Colour [,Clip]] - Colour -1 = shape colours, -2 = with colour 0; ShapeWidth < 0 = mirrored"}
 
 !astatement
 !args{#word,#word,#long,#word,#word}
@@ -179,6 +192,39 @@
 !libs {#bitmaplib,#ia1|#pd0,#graphicslib,#la6}
 !subs {do_nchunkyToBtmV39,0,0}
 !name {"NChunkyToBitmapV39","#Bitmap"}
+
+!astatement
+!args{#word,#word,#long,#word,#word,#word,#word}
+!libs
+!subs{do_nchunkyblitscaled,0,0}
+!name{"NChunkyBlitScaled","ShapeWidth, ShapeHeight, ShapeAddress, X, Y, DestWidth, DestHeight - DestWidth < 0 = mirrored"}
+
+!astatement
+!args{#long,#word,#word}
+!libs
+!subs{do_nusechunkymem,0,0}
+!name{"NUseChunkyMem","Address, Width, Height - use any memory (e.g. part of a buffer) as current chunky buffer"}
+
+!afunction{#long}
+!args
+!libs
+!subs{do_nchunkywidth,0,0}
+!name{"NChunkyWidth","- width of the current chunky buffer"}
+
+!afunction{#long}
+!args
+!libs
+!subs{do_nchunkyheight,0,0}
+!name{"NChunkyHeight","- height of the current chunky buffer"}
+
+!afunction{#long}
+!args{#long,#word,#word,#word,#byte}
+!libs
+!subs{do_nchunkyfontchar,0,0}
+!args{#long,#word,#word,#word,#byte,#word}
+!libs
+!subs{do_nchunkyfontchar2,0,0}
+!name{"NChunkyFontChar","(Font, Char, X, Y, Colour [,Clip]) - draw a character of a nibble font (Wing Commander), returns its advance"}
 
 
 finit: !nullsub{codefinit,0,0}
@@ -262,6 +308,541 @@ RTS    ;35c: 4e75
 RTS    ;38a: 4e75
 
 ; ---------------------------------------------------------------------------
+; NChunkyBlit ShapeWidth, ShapeHeight, ShapeAddress, X, Y, Colour [,Clip]
+;   (forms with Colour; the form without Colour is do_nchunkyblit above
+;   and stays unchanged, so it is not slowed down)
+;   Colour 0..255: shape bytes = 0 are transparent, every shape byte <> 0
+;            is written as Colour (one mask shape serves all colours,
+;            e.g. font glyphs)
+;   Colour = -1: shape bytes <> 0 are copied (shape colours, 0 transparent)
+;   Colour = -2: all shape bytes are copied, colour 0 too (backgrounds)
+;   ShapeWidth < 0: mirrored horizontally (shape columns read backwards)
+;   Clip = 0 or omitted: no clipping, the shape must lie completely inside
+;            the current chunky buffer (fastest, like NChunkyBlit)
+;   Clip <> 0: clipped to the current chunky buffer, X and Y may be
+;            negative
+;   Mode and direction are checked once per call; each of the six
+;   combinations has its own loop. Word arguments are sign-extended,
+;   runs on 68000 and up. 2026-11-13
+; ---------------------------------------------------------------------------
+.do_nchunkyblitcol:                   ; d0: W (< 0 mirrored), d1: H, d2: ShapeAddress, d3: X, d4: Y, d5: Colour
+  MOVEQ #0,D6                         ; no Clip argument: no clipping
+.do_nchunkyblitcol2:                  ; d0-d5 as above, d6: Clip
+  EXT.L D0                            ; word arguments -> longwords
+  EXT.L D1
+  EXT.L D3
+  EXT.L D4
+  EXT.L D6
+  MOVE.L D6,D7                        ; d7 = Clip
+  MOVEA.L D2,A0                       ; a0 = first shape byte
+  SUBA.L A3,A3                        ; a3 = 0: not mirrored
+  TST.L D0
+  BPL.W ncbc_nomir
+    NEG.L D0
+    MOVEA.W #1,A3                     ; mirrored: read backwards with -(a0),
+    ADDA.L D0,A0                      ; starting behind the last column
+  ncbc_nomir:
+  MOVE.L D0,D6                        ; d6 = bytes per shape row
+  MOVEQ #0,D2
+  MOVE.W chunkyWidth(PC),D2           ; d2 = buffer width
+  TST.L D7
+  BEQ.W nchunkyblitcol_go
+  TST.L D3                            ; clip left: skip -X columns
+  BPL.W ncbc_xok
+    CMPA.W #0,A3
+    BNE.W ncbc_xmir
+      SUBA.L D3,A0                    ; forwards: a0 + (-X)
+      BRA.W ncbc_xdone
+    ncbc_xmir:
+      ADDA.L D3,A0                    ; backwards: a0 - (-X)
+    ncbc_xdone:
+    ADD.L D3,D0
+    MOVEQ #0,D3
+  ncbc_xok:
+  TST.L D4                            ; clip top: skip -Y rows
+  BPL.W ncbc_yok
+    MOVE.L D4,D7
+    NEG.L D7
+    MULU D6,D7
+    ADDA.L D7,A0
+    ADD.L D4,D1
+    MOVEQ #0,D4
+  ncbc_yok:
+  MOVE.L D2,D7                        ; clip right
+  SUB.L D3,D7
+  CMP.L D7,D0
+  BLE.W ncbc_wok
+    MOVE.L D7,D0
+  ncbc_wok:
+  MOVEQ #0,D7                         ; clip bottom
+  MOVE.W chunkyHeight(PC),D7
+  SUB.L D4,D7
+  CMP.L D7,D1
+  BLE.W ncbc_hok
+    MOVE.L D7,D1
+  ncbc_hok:
+
+.nchunkyblitcol_go:                   ; d0: W, d1: H, d2: buffer width, d3: X, d4: Y, d6: shape row, a0: shape, a3: mirrored
+  TST.L D0
+  BLE.W nchunkyblitcol_end
+  TST.L D1
+  BLE.W nchunkyblitcol_end
+  MOVEA.L ptr_chunky(PC),A1           ; a1 = first target byte
+  MOVE.L D4,D7
+  MULU D2,D7
+  ADDA.L D7,A1
+  ADDA.L D3,A1
+  SUB.L D0,D2                         ; d2 = buffer modulo
+  SUBQ.L #1,D1                        ; DBRA counters
+  CMPA.W #0,A3
+  BNE.W nchunkyblitcol_bwd
+
+  SUB.L D0,D6                         ; forwards: d6 = shape modulo
+  SUBQ.L #1,D0
+  CMPI.W #-1,D5
+  BEQ.W ncbc_fcopy
+  CMPI.W #-2,D5
+  BEQ.W ncbc_fall
+  ncbc_fcol:                          ; Colour: bytes <> 0 -> Colour
+    MOVE.L D0,D3
+    ncbc_fcol_x:
+      TST.B (A0)+
+      BEQ.W ncbc_fcol_s
+        MOVE.B D5,(A1)
+      ncbc_fcol_s:
+      ADDQ.L #1,A1
+    DBRA D3,ncbc_fcol_x
+    ADDA.L D6,A0
+    ADDA.L D2,A1
+  DBRA D1,ncbc_fcol
+  BRA.W nchunkyblitcol_end
+  ncbc_fcopy:                         ; -1: bytes <> 0 are copied
+    MOVE.L D0,D3
+    ncbc_fcopy_x:
+      MOVE.B (A0)+,D7
+      BEQ.W ncbc_fcopy_s
+        MOVE.B D7,(A1)
+      ncbc_fcopy_s:
+      ADDQ.L #1,A1
+    DBRA D3,ncbc_fcopy_x
+    ADDA.L D6,A0
+    ADDA.L D2,A1
+  DBRA D1,ncbc_fcopy
+  BRA.W nchunkyblitcol_end
+  ncbc_fall:                          ; -2: all bytes are copied
+    MOVE.L D0,D3
+    ncbc_fall_x:
+      MOVE.B (A0)+,(A1)+
+    DBRA D3,ncbc_fall_x
+    ADDA.L D6,A0
+    ADDA.L D2,A1
+  DBRA D1,ncbc_fall
+  BRA.W nchunkyblitcol_end
+
+.nchunkyblitcol_bwd:                  ; mirrored: a0 runs backwards
+  ADD.L D0,D6                         ; d6 = shape row + pixels per row
+  SUBQ.L #1,D0
+  CMPI.W #-1,D5
+  BEQ.W ncbc_bcopy
+  CMPI.W #-2,D5
+  BEQ.W ncbc_ball
+  ncbc_bcol:                          ; Colour: bytes <> 0 -> Colour
+    MOVE.L D0,D3
+    ncbc_bcol_x:
+      TST.B -(A0)
+      BEQ.W ncbc_bcol_s
+        MOVE.B D5,(A1)
+      ncbc_bcol_s:
+      ADDQ.L #1,A1
+    DBRA D3,ncbc_bcol_x
+    ADDA.L D6,A0
+    ADDA.L D2,A1
+  DBRA D1,ncbc_bcol
+  BRA.W nchunkyblitcol_end
+  ncbc_bcopy:                         ; -1: bytes <> 0 are copied
+    MOVE.L D0,D3
+    ncbc_bcopy_x:
+      MOVE.B -(A0),D7
+      BEQ.W ncbc_bcopy_s
+        MOVE.B D7,(A1)
+      ncbc_bcopy_s:
+      ADDQ.L #1,A1
+    DBRA D3,ncbc_bcopy_x
+    ADDA.L D6,A0
+    ADDA.L D2,A1
+  DBRA D1,ncbc_bcopy
+  BRA.W nchunkyblitcol_end
+  ncbc_ball:                          ; -2: all bytes are copied
+    MOVE.L D0,D3
+    ncbc_ball_x:
+      MOVE.B -(A0),(A1)+
+    DBRA D3,ncbc_ball_x
+    ADDA.L D6,A0
+    ADDA.L D2,A1
+  DBRA D1,ncbc_ball
+
+.nchunkyblitcol_end:
+RTS
+
+; ---------------------------------------------------------------------------
+; NChunkyFontChar (Font, Char, X, Y, Colour [,Clip])
+;   draws character Char of a nibble font (format of the Wing Commander
+;   CD32 fonts, see below) into the current chunky buffer, set pixels in
+;   Colour, the others stay transparent; returns the advance in pixels.
+;   Clip = 0 or omitted: no clipping, the character must lie completely
+;            inside the buffer (fastest)
+;   Clip <> 0: a character that lies completely inside is drawn just as
+;            fast, otherwise pixel by pixel with clipping
+;   Inner loop like the original (DrawFontChar $2FD6A in wing.english),
+;   with shifts instead of the jump table. Runs on 68000 and up.
+;   2026-11-12
+;
+;   Font format:
+;     +0 .. +3  (max. width, line height, text colour, background colour)
+;     +4        per character 0..255 four bytes:
+;               word offset of the character data (from font start),
+;               byte width in pixels (0 = empty), byte advance
+;     character data: byte rows (0 = nothing to draw), byte offset of the
+;               first row from the top, then per row (width + 3) / 4 bytes,
+;               4 pixels per byte in bit 3..0 (bit 3 = left pixel)
+; ---------------------------------------------------------------------------
+.do_nchunkyfontchar:                  ; d0: Font, d1: Char, d2: X, d3: Y, d4: Colour
+  MOVEQ #0,D5                         ; no clipping
+.do_nchunkyfontchar2:                 ; d5: Clip
+  MOVEA.L D0,A2                       ; a2 = font
+  ANDI.L #255,D1
+  LSL.L #2,D1
+  LEA 4(A2,D1.L),A3                   ; a3 = character entry
+  MOVEQ #0,D6
+  MOVE.B 3(A3),D6                     ; d6 = advance (result)
+  MOVEQ #0,D7
+  MOVE.B 2(A3),D7                     ; d7 = width
+  BEQ.W ncfc_end
+  MOVEQ #0,D1
+  MOVE.W (A3),D1
+  ADDA.L D1,A2                        ; a2 = character data
+  MOVEQ #0,D1
+  MOVE.B (A2)+,D1                     ; d1 = rows
+  BEQ.W ncfc_end
+  MOVEQ #0,D0
+  MOVE.B (A2)+,D0                     ; offset of the first row
+  EXT.L D2                            ; word arguments -> longwords
+  EXT.L D3
+  ADD.L D0,D3                         ; d3 = first row
+  SUBQ.L #1,D7
+  LSR.L #2,D7                         ; d7 = bytes per row - 1
+  TST.W D5                            ; Clip: completely inside?
+  BEQ.W ncfc_fast
+  TST.L D2
+  BMI.W ncfc_slow
+  TST.L D3
+  BMI.W ncfc_slow
+  MOVE.L D7,D0                        ; X + bytes per row * 4 <= width
+  ADDQ.L #1,D0
+  LSL.L #2,D0
+  ADD.L D2,D0
+  MOVEQ #0,D5
+  MOVE.W chunkyWidth(PC),D5
+  CMP.L D5,D0
+  BGT.W ncfc_slow
+  MOVE.L D3,D0                        ; Y + rows <= height
+  ADD.L D1,D0
+  MOVEQ #0,D5
+  MOVE.W chunkyHeight(PC),D5
+  CMP.L D5,D0
+  BGT.W ncfc_slow
+
+  ncfc_fast:                          ; without any checks
+  MOVEQ #0,D5
+  MOVE.W chunkyWidth(PC),D5           ; d5 = bytes per buffer row
+  MOVEA.L ptr_chunky(PC),A1           ; a1 = first target row
+  MOVE.L D3,D0
+  MULU D5,D0
+  ADDA.L D0,A1
+  ADDA.L D2,A1
+  SUBQ.L #1,D1                        ; DBRA counter
+  ncfc_row:
+    MOVEA.L A1,A0
+    MOVE.L D7,D2
+    ncfc_byte:
+      MOVE.B (A2)+,D0                 ; 4 pixels, bit 3 = left
+      LSL.B #5,D0                     ; bit 3 -> carry, bits 2..0 -> bits 7..5
+      BCC.W ncfc_p1
+        MOVE.B D4,(A0)
+      ncfc_p1:
+      ADD.B D0,D0
+      BCC.W ncfc_p2
+        MOVE.B D4,1(A0)
+      ncfc_p2:
+      ADD.B D0,D0
+      BCC.W ncfc_p3
+        MOVE.B D4,2(A0)
+      ncfc_p3:
+      ADD.B D0,D0
+      BCC.W ncfc_p4
+        MOVE.B D4,3(A0)
+      ncfc_p4:
+      ADDQ.L #4,A0
+    DBRA D2,ncfc_byte
+    ADDA.L D5,A1
+  DBRA D1,ncfc_row
+  BRA.W ncfc_end
+
+  ncfc_slow:                          ; pixel by pixel with clipping
+  MOVE.L D6,-(A7)                     ; keep the advance
+  MOVEQ #0,D5
+  MOVE.W chunkyWidth(PC),D5           ; d5 = width
+  ADDQ.L #1,D7
+  LSL.L #2,D7
+  SUBQ.L #1,D7                        ; d7 = pixels per row - 1
+  SUBQ.L #1,D1                        ; DBRA counter
+  ncfc_srow:
+    TST.L D3                          ; row inside?
+    BMI.W ncfc_snext
+    MOVEQ #0,D0
+    MOVE.W chunkyHeight(PC),D0
+    CMP.L D0,D3
+    BGE.W ncfc_snext
+    MOVEA.L ptr_chunky(PC),A1         ; a1 = target row
+    MOVE.L D3,D0
+    MULU D5,D0
+    ADDA.L D0,A1
+    MOVEA.L A2,A3                     ; a3 = character row
+    MOVEA.L D2,A0                     ; a0 = x
+    MOVE.L D7,D6
+    MOVE.B #$80,D0                    ; $80 = load the next byte
+    ncfc_spix:
+      CMPI.B #$80,D0
+      BNE.W ncfc_shave
+        MOVE.B (A3)+,D0               ; bits 3..0 -> 7..4, end mark in bit 3
+        LSL.B #4,D0
+        ORI.B #8,D0
+      ncfc_shave:
+      ADD.B D0,D0                     ; next pixel -> carry
+      BCC.W ncfc_snopix
+      CMPA.W #0,A0                    ; 0 <= x < width
+      BLT.W ncfc_snopix
+      CMPA.L D5,A0
+      BGE.W ncfc_snopix
+        MOVE.B D4,0(A1,A0.L)
+      ncfc_snopix:
+      ADDQ.L #1,A0
+    DBRA D6,ncfc_spix
+    ncfc_snext:
+    MOVE.L D7,D0                      ; next character row
+    ADDQ.L #1,D0
+    LSR.L #2,D0
+    ADDA.L D0,A2
+    ADDQ.L #1,D3
+  DBRA D1,ncfc_srow
+  MOVE.L (A7)+,D6
+
+  ncfc_end:
+  MOVE.L D6,D0                        ; result: advance
+RTS
+
+; ---------------------------------------------------------------------------
+; NChunkyBlitScaled ShapeWidth, ShapeHeight, ShapeAddress, X, Y,
+;                   DestWidth, DestHeight
+;   draws a chunky shape (ShapeWidth x ShapeHeight bytes) scaled to
+;   DestWidth x DestHeight pixels with its top left corner at X, Y into
+;   the current chunky buffer; shape bytes = 0 are transparent.
+;   Nearest pixel, no averaging (right for palette colours):
+;     shape column = (dest column * ShapeWidth) / DestWidth
+;     shape row    = (dest row * ShapeHeight) / DestHeight
+;   (exactly, with remainders instead of fixed point; like DrawShapeScaled
+;   $2EC98 in Wing Commander CD32). DestWidth < 0: mirrored horizontally.
+;   Always clipped to the buffer, at most 1024 visible pixels per row.
+;   The shape columns of the visible part are computed once per call into
+;   a table. Word arguments, sizes up to 32767; runs on 68000 and up.
+;   2026-11-12
+; ---------------------------------------------------------------------------
+.do_nchunkyblitscaled:                ; d0: W, d1: H, d2: Shape, d3: X, d4: Y, d5: DW, d6: DH
+  EXT.L D0                            ; word arguments -> longwords
+  EXT.L D1
+  EXT.L D3
+  EXT.L D4
+  EXT.L D5
+  EXT.L D6
+  MOVEA.L D2,A0                       ; a0 = shape
+  SUBA.L A2,A2                        ; a2 = 0: not mirrored (a2 is free until the table is built)
+  TST.L D5
+  BPL.W ncbs_noflip
+    NEG.L D5
+    MOVEA.W #1,A2
+  ncbs_noflip:
+  TST.L D0
+  BLE.W ncbs_end
+  TST.L D1
+  BLE.W ncbs_end
+  TST.L D5
+  BLE.W ncbs_end
+  TST.L D6
+  BLE.W ncbs_end
+  MOVE.L D1,ncbs_h
+  MOVE.L D4,ncbs_y
+  MOVE.L D6,ncbs_dh
+
+  ; ---- visible columns xs .. xe ----
+  MOVE.L D3,D7                        ; d7 = xs = max(X, 0)
+  BPL.W ncbs_xsok
+    MOVEQ #0,D7
+  ncbs_xsok:
+  MOVE.L D3,D2                        ; d2 = xe = X + DW - 1
+  ADD.L D5,D2
+  SUBQ.L #1,D2
+  MOVEQ #0,D1                         ; xe <= width - 1
+  MOVE.W chunkyWidth(PC),D1
+  SUBQ.L #1,D1
+  CMP.L D1,D2
+  BLE.W ncbs_xe1
+    MOVE.L D1,D2
+  ncbs_xe1:
+  MOVE.L D7,D1                        ; xe <= xs + 1023 (table size)
+  ADDI.L #1023,D1
+  CMP.L D1,D2
+  BLE.W ncbs_xe2
+    MOVE.L D1,D2
+  ncbs_xe2:
+  SUB.L D7,D2                         ; d2 = pixels per row - 1
+  BMI.W ncbs_end
+  MOVE.L D7,ncbs_xs
+  MOVE.L D2,ncbs_cnt
+
+  ; ---- column table: col = ((xs - X + i) * W) / DW ----
+  MOVE.L D7,D1
+  SUB.L D3,D1
+  MULU D0,D1
+  DIVU D5,D1                          ; low word: col, high word: remainder
+  MOVEQ #0,D4
+  MOVE.W D1,D4                        ; d4 = col
+  CLR.W D1
+  SWAP D1                             ; d1 = remainder
+  MOVEQ #0,D6
+  MOVE.W D0,D6
+  DIVU D5,D6
+  MOVEQ #0,D7
+  MOVE.W D6,D7                        ; d7 = W / DW
+  CLR.W D6
+  SWAP D6                             ; d6 = W mod DW
+  LEA ncbs_tab,A1
+  ncbs_tab_loop:
+    MOVE.W D4,D3
+    CMPA.W #0,A2
+    BEQ.W ncbs_tab_nf
+      MOVE.W D0,D3                    ; mirrored: W - 1 - col
+      SUBQ.W #1,D3
+      SUB.W D4,D3
+    ncbs_tab_nf:
+    MOVE.W D3,(A1)+
+    ADD.L D7,D4
+    ADD.L D6,D1
+    CMP.L D5,D1
+    BLT.W ncbs_tab_nc
+      SUB.L D5,D1
+      ADDQ.L #1,D4
+    ncbs_tab_nc:
+  DBRA D2,ncbs_tab_loop
+
+  ; ---- visible rows ys .. ye ----
+  MOVE.L ncbs_y,D3                    ; d3 = Y
+  MOVE.L ncbs_dh,D5                   ; d5 = DH
+  MOVE.L ncbs_h,D1                    ; d1 = H
+  MOVE.L D3,D7                        ; d7 = ys = max(Y, 0)
+  BPL.W ncbs_ysok
+    MOVEQ #0,D7
+  ncbs_ysok:
+  MOVE.L D3,D2                        ; d2 = ye = min(Y + DH - 1, height - 1)
+  ADD.L D5,D2
+  SUBQ.L #1,D2
+  MOVEQ #0,D4
+  MOVE.W chunkyHeight(PC),D4
+  SUBQ.L #1,D4
+  CMP.L D4,D2
+  BLE.W ncbs_ye
+    MOVE.L D4,D2
+  ncbs_ye:
+  SUB.L D7,D2                         ; d2 = rows - 1
+  BMI.W ncbs_end
+  MOVEQ #0,D4                         ; a1 = first target byte
+  MOVE.W chunkyWidth(PC),D4
+  MOVEA.L ptr_chunky(PC),A1
+  MOVE.L D7,D6
+  MULU D4,D6
+  ADDA.L D6,A1
+  ADDA.L ncbs_xs,A1
+  MOVE.L D7,D6                        ; first shape row = ((ys - Y) * H) / DH
+  SUB.L D3,D6
+  MULU D1,D6
+  DIVU D5,D6
+  MOVEQ #0,D7
+  MOVE.W D6,D7
+  CLR.W D6
+  SWAP D6                             ; d6 = remainder
+  MULU D0,D7
+  ADDA.L D7,A0                        ; a0 = shape row
+  MOVEQ #0,D3
+  MOVE.W D1,D3
+  DIVU D5,D3
+  MOVEQ #0,D1
+  MOVE.W D3,D1                        ; d1 = H / DH
+  CLR.W D3
+  SWAP D3                             ; d3 = H mod DH
+  MULU D0,D1                          ; d1 = (H / DH) * W bytes
+
+  ; ---- draw: d0 W, d1 row step, d2 rows, d3 row remainder step,
+  ;      d5 DH, d6 remainder, a0 shape row, a1 target row ----
+  ncbs_row:
+    MOVEA.L A1,A2
+    LEA ncbs_tab,A3
+    MOVE.L ncbs_cnt,D7
+    ncbs_pix:
+      MOVE.W (A3)+,D4                 ; shape column
+      MOVE.B 0(A0,D4.W),D4
+      BEQ.W ncbs_skip                 ; colour 0 = transparent
+        MOVE.B D4,(A2)
+      ncbs_skip:
+      ADDQ.L #1,A2
+    DBRA D7,ncbs_pix
+    ADDA.W chunkyWidth(PC),A1
+    ADDA.L D1,A0
+    ADD.L D3,D6
+    CMP.L D5,D6
+    BLT.W ncbs_nr
+      SUB.L D5,D6
+      ADDA.L D0,A0
+    ncbs_nr:
+  DBRA D2,ncbs_row
+
+  ncbs_end:
+RTS
+
+; ---------------------------------------------------------------------------
+; NUseChunkyMem Address, Width, Height
+;   makes any memory the current chunky buffer, e.g. a part of a buffer
+;   (Address = buffer + Y * width, Width = width, Height = rows), so that
+;   all drawing commands clip to it. Nothing is allocated; switch back
+;   with NUseChunkyBuffer or NUseChunkyMem. 2026-11-12
+; NChunkyWidth / NChunkyHeight: size of the current chunky buffer
+; ---------------------------------------------------------------------------
+.do_nusechunkymem:                    ; d0: Address, d1: Width, d2: Height
+  LEA ptr_chunky(PC),A0
+  MOVE.L D0,(A0)+
+  MOVE.W D1,(A0)+
+  MOVE.W D2,(A0)
+RTS
+
+.do_nchunkywidth:
+  MOVEQ #0,D0
+  MOVE.W chunkyWidth(PC),D0
+RTS
+
+.do_nchunkyheight:
+  MOVEQ #0,D0
+  MOVE.W chunkyHeight(PC),D0
+RTS
+
+; ---------------------------------------------------------------------------
 ; NChunkyCls Colour [,FirstRow, NumRows]
 ;   fills the current chunky buffer (or only the rows FirstRow ..
 ;   FirstRow + NumRows - 1, clipped to the buffer) with Colour.
@@ -273,7 +854,7 @@ RTS    ;38a: 4e75
   MOVEQ #0,D1                         ; FirstRow = 0
   MOVE.W chunkyHeight(PC),D2          ; NumRows = height
 .do_nchunkycls2:                      ; d0: Colour, d1: FirstRow, d2: NumRows
-  MOVEM.L D2-D7/A2-A6,-(A7)
+  MOVEM.L A4-A6,-(A7)                 ; only A4-A6 must be kept (see header)
   MOVE.W D2,D7                        ; d7 = NumRows (later: byte counter)
   EXT.L D1
   EXT.L D7
@@ -346,7 +927,7 @@ RTS    ;38a: 4e75
     MOVE.L D0,-(A0)
   BRA.W nccls_lw
   nccls_end:
-  MOVEM.L (A7)+,D2-D7/A2-A6
+  MOVEM.L (A7)+,A4-A6
 RTS
 
 .do_nchunkyplot: ;d0:X, d1:Y, d2:Colour
@@ -366,7 +947,6 @@ RTS
 ;   (upper register halves are ignored), runs on 68000 and up. 2026-11-05
 ; ---------------------------------------------------------------------------
 .do_nchunkyboxf:                      ; d0: X1, d1: Y1, d2: X2, d3: Y2, d4: Colour
-  MOVEM.L D2-D7/A2,-(A7)
   EXT.L D0                            ; word arguments -> longwords
   EXT.L D1
   EXT.L D2
@@ -444,7 +1024,6 @@ RTS
     ADDA.L D5,A0
   DBRA D3,ncbox_row
   ncbox_end:
-  MOVEM.L (A7)+,D2-D7/A2
 RTS
 
 .do_nchunkypoint: ;d0:X1, d1:Y1
@@ -658,3 +1237,9 @@ rst1:         Dc.l 0        ; needed for V40 function
 btm:          Dc.l 0
 rst2:         Dc.l 0        ; needed for V39 functions
 btm2:         Dc.l 0
+ncbs_xs:      Dc.l 0        ; NChunkyBlitScaled: first visible column
+ncbs_cnt:     Dc.l 0        ;   visible pixels per row - 1
+ncbs_h:       Dc.l 0        ;   ShapeHeight
+ncbs_y:       Dc.l 0        ;   Y
+ncbs_dh:      Dc.l 0        ;   DestHeight
+ncbs_tab:     Ds.w 1024     ;   shape column per visible pixel
