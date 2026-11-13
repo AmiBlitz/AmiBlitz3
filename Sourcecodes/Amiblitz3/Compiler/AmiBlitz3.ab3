@@ -14,7 +14,7 @@
 ; MakeSmallest    = 0
 ; FuncOptimize    = 0
 ; Version         = 3.14.0
-; NumberOfBuilds  = 693
+; NumberOfBuilds  = 695
 ; 
 ; Debugger
 ; -------------------------------------------------------
@@ -30,11 +30,11 @@
 ; 
 ; Editor
 ; -------------------------------------------------------
-; CursorLine      = 27121
-; CursorColumn    = 26
-; LabelSearch     = ""
+; CursorLine      = 23073
+; CursorColumn    = 13
+; LabelSearch     = "jmp err"
 ; LabelRemark     = 0
-; LabelAll        = 0
+; LabelAll        = 1
 ; LabelCase       = 0
 ; LabelPosition   = 0
 ; 
@@ -3917,6 +3917,9 @@ insertDebugTrapa:
   CEND
   ; < new                                                   ;no debugging of Macros!
   TST.w direct_mode : BNE debugstuffa_rts                   ;or while in direct mode...
+  ;-- no debug traps inside SetInt ... End SetInt: a TRAP in an interrupt reaches the
+  ;-- trap handler of the interrupted task (debuglib uses tc_TrapCode), not the debugger -> Guru
+  TST.w intstring : BNE debugstuffa_rts
 
   MOVE.l destpointer,d_pc
   MOVE.l bigpc,d_bigpc
@@ -5304,14 +5307,9 @@ intlineat:  Ds.l 1        ; storing the current line for routine errchx
   MOVE.l intstart0(PC),D1 : JSR writelong               ; code to store registers on stack
 
   TST.b debugmode : BEQ.w 'norerr
-    ;
-    ;debugga stuff..
-    ;
-    MOVEQ.l #$02,D1 : BSR.w writetrap
-    BSR.w addoff
-    MOVE.l destpointer,intcleanat : JSR writelong
-    MOVE.w intlevel,D1 : JSR writeword
-    MOVE.w #$C30B,D1 : JSR Atokejsr                         ; (runerrslib, stackchk): disable stack checks
+    ;-- no TRAP #2 here any more (see insertDebugTrap): a TRAP inside the interrupt
+    ;-- would reach the interrupted task instead of the debugger and cause a Guru
+    MOVE.w #$C30B,D1 : JSR Atokejsr                         ; (runerrlib, gosuper): disable stack checks
  'norerr
 
   MOVE.w #$FED3,D1 : BSR.w uselib                           ; 65235, strings1lib
@@ -23071,11 +23069,8 @@ RTS
 
     ;-- close interrupt code defined by SetInt
     TST.b debugmode : BEQ.w 'norerrf1
-      MOVEQ.l #$03,D1 : JSR writetrap
-      MOVE.w dontwrite_nomemleft,D1 : BNE.w 'norerrf1
-        MOVEA.l intcleanat,A0
-        MOVE.l destpointer,(A0)
-        MOVE.w #$C30C,D1 : BSR.w Atokejsr      ; (runerrlib, gouser)
+      ;-- no TRAP #3 here any more (see SetInt), only enable the stack checks again
+      MOVE.w #$C30C,D1 : BSR.w Atokejsr      ; (runerrlib, gouser)
    'norerrf1
 
     MOVE.w intstring,D1 : BEQ.w JUMP_interr
@@ -23134,6 +23129,7 @@ RTS
  'l10
 
   TST.b debugmode : BEQ.w newstop
+    TST.w intstring : BNE.w JMP_interr6                              ; debugger can't stop inside SetInt ... End SetInt
     MOVE.w #$D501,D1 : BRA.w Atokejsr                            ; debuglib/Stop
   newstop:
     CNIF #stopignore
@@ -23153,7 +23149,7 @@ JMP writeword
 .do_Cont:
 JMP badconterr        ;cont not currently supported!
 
-
+JMP_interr6: JMP interr6
 
 free_Fors:
   MOVEA.l _execbase,A6
@@ -26492,7 +26488,6 @@ JMP handle_compileerror
   JMP exit                                                 ;-6
 
 
-old_optimize_fpu:    Ds.w 1
 .pluginbase:
   destpointer:       Ds.l 1                                ; was "pc" org source
   optimize_config:   Ds.w 1                                ; current optimize configuration
@@ -27198,6 +27193,10 @@ Even
   MOVEM.l d0-d5/a0-a6,-(a7)
   MOVE.w optimize_fpu,d0
   CMP.w old_optimize_fpu,d0: BEQ 'skipsetfpu
+    MOVEQ #0,D0                 ; parameter for setfpumode: bit 1 = fpu on
+    TST.b optimize_fpu : BEQ 'skipfpu
+      BSET #1,D0
+   'skipfpu
     MOVEQ #0,d3                 ; AB pre 2.27 hack
     MOVEQ #0,d5
     MOVE.w #$203c,d1 : JSR writeword
@@ -28449,6 +28448,7 @@ inctab               Ds.l 40
 includeline          Ds.l 1
 objectcount          Ds.w 1
 savefuncspace        Ds.l 1
+old_optimize_fpu     Ds.w 1                              ; .do_OPTIMIZE: fpu mode before this OPTIMIZE (never put it in front of .pluginbase!)
 callgraph            Ds.l 1                              ; list of call edges {next, caller, callee} (in mempool2)
 ;lasttrap1            Ds.l 1
 currentfunccall      Ds.l 1
