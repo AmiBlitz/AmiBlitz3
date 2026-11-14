@@ -110,7 +110,10 @@
 !args{#long,#word,#word}
 !libs
 !subs{do_nchunkybuffer,0,0}
-!name{"NChunkyBuffer","(#Buffer, Width, Height) - Allocate a chunky buffer"}
+!args{#long,#word,#word,#long}
+!libs
+!subs{do_nchunkybuffer2,0,0}
+!name{"NChunkyBuffer","(#Buffer, Width, Height [,Address]) - Allocate a chunky buffer, or use Address (no allocation); becomes the current buffer"}
 
 !astatement
 !args{#word,#word,#long,#word,#word}
@@ -167,7 +170,16 @@
 !args
 !libs
 !subs{do_nchunkyid,0,0}
-!name{"NChunkyID","- Return the chunkybuffer memory pointer"}
+!args{#long}
+!libs
+!subs{do_nchunkyid2,0,0}
+!name{"NChunkyID","[(#Buffer)] - memory pointer of the current or of the given chunky buffer"}
+
+!afunction{#long}
+!args
+!libs
+!subs{do_nchunkyused,0,0}
+!name{"NChunkyUsed","- number of the current chunky buffer"}
 
 !astatement
 !args{#word,#word,#word,#word,#byte}
@@ -200,22 +212,28 @@
 !name{"NChunkyBlitScaled","ShapeWidth, ShapeHeight, ShapeAddress, X, Y, DestWidth, DestHeight - DestWidth < 0 = mirrored"}
 
 !astatement
-!args{#long,#word,#word}
+!args{#word,#word,#long,#word,#word,#long,#long}
 !libs
-!subs{do_nusechunkymem,0,0}
-!name{"NUseChunkyMem","Address, Width, Height - use any memory (e.g. part of a buffer) as current chunky buffer"}
+!subs{do_nchunkyblitrot,0,0}
+!name{"NChunkyBlitRot","ShapeWidth, ShapeHeight, ShapeAddress, X, Y, HotX*65536+HotY, Angle*65536+Zoom - rotated (degrees) and scaled (256 = 1:1) around the hot spot; ShapeWidth < 0 = mirrored"}
 
 !afunction{#long}
 !args
 !libs
 !subs{do_nchunkywidth,0,0}
-!name{"NChunkyWidth","- width of the current chunky buffer"}
+!args{#long}
+!libs
+!subs{do_nchunkywidth2,0,0}
+!name{"NChunkyWidth","[(#Buffer)] - width of the current or of the given chunky buffer"}
 
 !afunction{#long}
 !args
 !libs
 !subs{do_nchunkyheight,0,0}
-!name{"NChunkyHeight","- height of the current chunky buffer"}
+!args{#long}
+!libs
+!subs{do_nchunkyheight2,0,0}
+!name{"NChunkyHeight","[(#Buffer)] - height of the current or of the given chunky buffer"}
 
 !afunction{#long}
 !args{#long,#word,#word,#word,#byte}
@@ -233,6 +251,7 @@ finit: !nullsub{codefinit,0,0}
 ; =========================================================
 
 do_nchunkybuffer: ;(d0:#Buffer, d1:Width, d2:Height) 
+  MOVE.W D0,chunkyUsed  ; becomes the current buffer
   BSR.W setCurrentChunky
 
   MOVE.W D1,4(A3) ; chunkyWidth
@@ -260,6 +279,29 @@ do_nchunkybuffer: ;(d0:#Buffer, d1:Width, d2:Height)
   MOVE.L D0,(A0)+ ; put memory address
   MOVE.W D3,(A0)+ ; chunkyWidth
   MOVE.W D4,(A0)  ; chunkyHeight
+RTS
+
+; ---------------------------------------------------------------------------
+; NChunkyBuffer #Buffer, Width, Height, Address
+;   no memory is allocated: the buffer uses Width x Height bytes at Address
+;   (e.g. another buffer or a part of it: Address = buffer + Y * width).
+;   The size in the list is set to 0, so NFreeChunkyBuffer and the library
+;   end never free this memory. Becomes the current buffer (like the form
+;   without Address); returns Address. An allocated buffer with the same
+;   number must be freed with NFreeChunkyBuffer first. 2026-11-13
+; ---------------------------------------------------------------------------
+.do_nchunkybuffer2:                   ; d0: #Buffer, d1: Width, d2: Height, d3: Address
+  MOVE.W D0,chunkyUsed
+  BSR.W setCurrentChunky              ; a3 = list entry
+  MOVE.L D3,(A3)                      ; address
+  MOVE.W D1,4(A3)                     ; width
+  MOVE.W D2,6(A3)                     ; height
+  CLR.L 8(A3)                         ; size 0 = not allocated
+  LEA ptr_chunky(PC),A0               ; current buffer
+  MOVE.L D3,(A0)+
+  MOVE.W D1,(A0)+
+  MOVE.W D2,(A0)
+  MOVE.L D3,D0                        ; result: address
 RTS
 
 .do_nchunkyblit:
@@ -818,28 +860,500 @@ RTS
 RTS
 
 ; ---------------------------------------------------------------------------
-; NUseChunkyMem Address, Width, Height
-;   makes any memory the current chunky buffer, e.g. a part of a buffer
-;   (Address = buffer + Y * width, Width = width, Height = rows), so that
-;   all drawing commands clip to it. Nothing is allocated; switch back
-;   with NUseChunkyBuffer or NUseChunkyMem. 2026-11-12
-; NChunkyWidth / NChunkyHeight: size of the current chunky buffer
+; NChunkyBlitRot ShapeWidth, ShapeHeight, ShapeAddress, X, Y, Hot, AngleZoom
+;   draws a chunky shape (ShapeWidth x ShapeHeight bytes, e.g. an unpacked
+;   TM6 shape) rotated and scaled into the current chunky buffer; shape
+;   bytes = 0 are transparent, clipped to the buffer.
+;   Hot       = HotX * 65536 + HotY: reference point inside the shape
+;               (TM6: left / top extent)
+;   X, Y      = position of the reference point in the buffer
+;   AngleZoom = Angle * 65536 + Zoom: Angle in whole degrees (any value,
+;               clockwise), Zoom 8.8 fixed point (256 = 1:1, 1..65535)
+;   ShapeWidth < 0: mirrored horizontally before rotating
+;   cos/sin from the table of Wing Commander CD32 (CosTable $2BDC2:
+;   floor(256 * cos a), a = 0..90; quadrants like CosD $2BFE4 / SinD $2BF7A).
+;   For every target pixel the shape pixel is found backwards (16.16 fixed
+;   point, nearest pixel); per row only the span inside the shape is
+;   visited (like TM6Span in WCData). Buffer width at most 2047.
+;   Word arguments, runs on 68000 and up. 2026-11-13
 ; ---------------------------------------------------------------------------
-.do_nusechunkymem:                    ; d0: Address, d1: Width, d2: Height
-  LEA ptr_chunky(PC),A0
-  MOVE.L D0,(A0)+
-  MOVE.W D1,(A0)+
-  MOVE.W D2,(A0)
+.do_nchunkyblitrot:                   ; d0: W (< 0 mirrored), d1: H, d2: Shape, d3: X, d4: Y, d5: Hot, d6: AngleZoom
+  EXT.L D0                            ; word arguments -> longwords
+  EXT.L D1
+  EXT.L D3
+  EXT.L D4
+  MOVE.L D2,ncbr_src
+  MOVEQ #0,D7
+  TST.L D0
+  BPL.W ncbr_nomir
+    NEG.L D0
+    MOVEQ #1,D7
+  ncbr_nomir:
+  MOVE.L D7,ncbr_flip
+  TST.L D0
+  BLE.W ncbr_end
+  TST.L D1
+  BLE.W ncbr_end
+  MOVE.L D0,ncbr_w
+  MOVE.L D3,ncbr_x
+  MOVE.L D4,ncbr_y
+  MOVE.L D0,D7                        ; wl = W << 16, hl = H << 16
+  SWAP D7
+  CLR.W D7
+  MOVE.L D7,ncbr_wl
+  MOVE.L D1,D7
+  SWAP D7
+  CLR.W D7
+  MOVE.L D7,ncbr_hl
+  MOVEQ #0,D7                         ; Hot: st = low word, sl = high word
+  MOVE.W D5,D7
+  MOVE.L D7,ncbr_st
+  CLR.W D5
+  SWAP D5
+  MOVE.L D5,ncbr_sl
+  MOVEQ #0,D2                         ; d2 = Zoom
+  MOVE.W D6,D2
+  BEQ.W ncbr_end
+  SWAP D6                             ; d6 = Angle -> 0..359
+  EXT.L D6
+  ncbr_wrap1:
+    TST.L D6
+    BPL.W ncbr_wrap2
+    ADDI.L #360,D6
+  BRA.W ncbr_wrap1
+  ncbr_wrap2:
+    CMPI.L #360,D6
+    BLT.W ncbr_wrap3
+    SUBI.L #360,D6
+  BRA.W ncbr_wrap2
+  ncbr_wrap3:
+
+  ; ---- cos / sin (8.8) like CosD / SinD ----
+  LEA ncbr_cos(PC),A0
+  MOVE.L D6,D3                        ; cos
+  CMPI.L #90,D3
+  BLT.W ncbr_c0
+  CMPI.L #180,D3
+  BLT.W ncbr_c1
+  CMPI.L #270,D3
+  BLT.W ncbr_c2
+    MOVE.L #360,D0                    ; 270..359:  T[360 - a]
+    SUB.L D3,D0
+    ADD.L D0,D0
+    MOVE.W 0(A0,D0.L),D0
+    EXT.L D0
+    BRA.W ncbr_cdone
+  ncbr_c2:                            ; 180..269: -T[a - 180]
+    MOVE.L D3,D0
+    SUBI.L #180,D0
+    ADD.L D0,D0
+    MOVE.W 0(A0,D0.L),D0
+    EXT.L D0
+    NEG.L D0
+    BRA.W ncbr_cdone
+  ncbr_c1:                            ; 90..179: -T[180 - a]
+    MOVE.L #180,D0
+    SUB.L D3,D0
+    ADD.L D0,D0
+    MOVE.W 0(A0,D0.L),D0
+    EXT.L D0
+    NEG.L D0
+    BRA.W ncbr_cdone
+  ncbr_c0:                            ; 0..89: T[a]
+    MOVE.L D3,D0
+    ADD.L D0,D0
+    MOVE.W 0(A0,D0.L),D0
+    EXT.L D0
+  ncbr_cdone:
+  BSR.W ncbr_fix                      ; ca = cos * 65536 / Zoom
+  MOVE.L D0,ncbr_ca
+  CMPI.L #90,D3                       ; sin
+  BLT.W ncbr_s0
+  CMPI.L #180,D3
+  BLT.W ncbr_s1
+  CMPI.L #270,D3
+  BLT.W ncbr_s2
+    MOVE.L D3,D0                      ; 270..359: -T[a - 270]
+    SUBI.L #270,D0
+    ADD.L D0,D0
+    MOVE.W 0(A0,D0.L),D0
+    EXT.L D0
+    NEG.L D0
+    BRA.W ncbr_sdone
+  ncbr_s2:                            ; 180..269: -T[270 - a]
+    MOVE.L #270,D0
+    SUB.L D3,D0
+    ADD.L D0,D0
+    MOVE.W 0(A0,D0.L),D0
+    EXT.L D0
+    NEG.L D0
+    BRA.W ncbr_sdone
+  ncbr_s1:                            ; 90..179: T[a - 90]
+    MOVE.L D3,D0
+    SUBI.L #90,D0
+    ADD.L D0,D0
+    MOVE.W 0(A0,D0.L),D0
+    EXT.L D0
+    BRA.W ncbr_sdone
+  ncbr_s0:                            ; 0..89: T[90 - a]
+    MOVEQ #90,D0
+    SUB.L D3,D0
+    ADD.L D0,D0
+    MOVE.W 0(A0,D0.L),D0
+    EXT.L D0
+  ncbr_sdone:
+  BSR.W ncbr_fix                      ; sa = sin * 65536 / Zoom
+  MOVE.L D0,ncbr_sa
+
+  ; ---- bounding box: radius = (mx + my) * Zoom / 256 + 2 ----
+  MOVE.L ncbr_sl,D0                   ; mx = max(sl, W - sl)
+  MOVE.L ncbr_w,D1
+  SUB.L D0,D1
+  CMP.L D0,D1
+  BLE.W ncbr_mx
+    MOVE.L D1,D0
+  ncbr_mx:
+  MOVE.L ncbr_st,D7                   ; my = max(st, H - st)
+  MOVE.L ncbr_hl,D1
+  SWAP D1
+  EXT.L D1
+  SUB.L D7,D1
+  CMP.L D7,D1
+  BLE.W ncbr_my
+    MOVE.L D1,D7
+  ncbr_my:
+  ADD.L D0,D7
+  MULU D2,D7
+  LSR.L #8,D7
+  ADDQ.L #2,D7                        ; d7 = radius
+  MOVE.L ncbr_x,D3
+  MOVE.L D3,D0                        ; d0 = xs = max(X - r, 0)
+  SUB.L D7,D0
+  BPL.W ncbr_xs
+    MOVEQ #0,D0
+  ncbr_xs:
+  MOVE.L D3,D1                        ; d1 = xe = min(X + r, width - 1)
+  ADD.L D7,D1
+  MOVEQ #0,D2
+  MOVE.W chunkyWidth(PC),D2
+  SUBQ.L #1,D2
+  CMP.L D2,D1
+  BLE.W ncbr_xe
+    MOVE.L D2,D1
+  ncbr_xe:
+  SUB.L D0,D1                         ; nx = xe - xs
+  BMI.W ncbr_end
+  MOVE.L D1,ncbr_nx
+  MOVE.L D0,D5                        ; d5 = xs
+  SUB.L D3,D0                         ; dx = xs - X
+  MOVE.L D0,ncbr_dx
+  MOVE.L ncbr_y,D3
+  MOVE.L D3,D0                        ; d0 = ys = max(Y - r, 0)
+  SUB.L D7,D0
+  BPL.W ncbr_ys
+    MOVEQ #0,D0
+  ncbr_ys:
+  MOVE.L D3,D1                        ; d1 = ye = min(Y + r, height - 1)
+  ADD.L D7,D1
+  MOVEQ #0,D2
+  MOVE.W chunkyHeight(PC),D2
+  SUBQ.L #1,D2
+  CMP.L D2,D1
+  BLE.W ncbr_ye
+    MOVE.L D2,D1
+  ncbr_ye:
+  SUB.L D0,D1                         ; rows - 1
+  BMI.W ncbr_end
+  MOVE.L D1,ncbr_rows
+  MOVE.L D0,D6                        ; dst = buffer + ys * width + xs
+  MOVEQ #0,D2
+  MOVE.W chunkyWidth(PC),D2
+  MULU D2,D6
+  ADD.L D5,D6
+  ADD.L ptr_chunky(PC),D6
+  MOVE.L D6,ncbr_dst
+  SUB.L D3,D0                         ; dy = ys - Y
+  MOVE.L D0,ncbr_dy
+
+  ; ---- U = dx * ca + dy * sa, V = dy * ca - dx * sa + st << 16 ----
+  MOVE.L ncbr_dx,D0
+  MOVE.L ncbr_ca,D1
+  BSR.W ncbr_mul
+  MOVE.L D0,ncbr_u
+  MOVE.L ncbr_dy,D0
+  MOVE.L ncbr_sa,D1
+  BSR.W ncbr_mul
+  ADD.L D0,ncbr_u
+  MOVE.L ncbr_dy,D0
+  MOVE.L ncbr_ca,D1
+  BSR.W ncbr_mul
+  MOVE.L D0,ncbr_v
+  MOVE.L ncbr_dx,D0
+  MOVE.L ncbr_sa,D1
+  BSR.W ncbr_mul
+  SUB.L D0,ncbr_v
+  MOVE.L ncbr_st,D0
+  SWAP D0
+  CLR.W D0
+  ADD.L D0,ncbr_v
+
+  ; ---- rows ----
+  ncbr_row:
+    MOVE.L ncbr_u,D0                  ; uu = (mirrored: -U) + sl << 16
+    MOVE.L ncbr_ca,D1                 ; du = (mirrored: -ca) ca
+    TST.L ncbr_flip
+    BEQ.W ncbr_rnf
+      NEG.L D0
+      NEG.L D1
+    ncbr_rnf:
+    MOVE.L ncbr_sl,D2
+    SWAP D2
+    CLR.W D2
+    ADD.L D2,D0
+    MOVE.L D0,ncbr_uu
+    MOVE.L D1,ncbr_du
+    MOVE.L ncbr_wl,D2                 ; span of u inside the shape
+    BSR.W ncbr_span
+    MOVE.L D4,ncbr_t0
+    MOVE.L D5,ncbr_t1
+    MOVE.L ncbr_v,D0                  ; span of v inside the shape
+    MOVE.L ncbr_sa,D1
+    NEG.L D1
+    MOVE.L ncbr_hl,D2
+    BSR.W ncbr_span
+    CMP.L ncbr_t0,D4                  ; t0 = max(...), t1 = min(...), 0..nx
+    BGE.W ncbr_k1
+      MOVE.L ncbr_t0,D4
+    ncbr_k1:
+    CMP.L ncbr_t1,D5
+    BLE.W ncbr_k2
+      MOVE.L ncbr_t1,D5
+    ncbr_k2:
+    TST.L D4
+    BPL.W ncbr_k3
+      MOVEQ #0,D4
+    ncbr_k3:
+    CMP.L ncbr_nx,D5
+    BLE.W ncbr_k4
+      MOVE.L ncbr_nx,D5
+    ncbr_k4:
+    CMP.L D5,D4
+    BGT.W ncbr_next
+    SUB.L D4,D5
+    MOVE.L D5,ncbr_cnt                ; pixels - 1
+    MOVE.L D4,ncbr_t0
+    MOVE.L D4,D0                      ; u0 = uu + t0 * du
+    MOVE.L ncbr_du,D1
+    BSR.W ncbr_mul
+    ADD.L ncbr_uu,D0
+    MOVE.L D0,ncbr_u0
+    MOVE.L ncbr_t0,D0                 ; v0 = V - t0 * sa
+    MOVE.L ncbr_sa,D1
+    BSR.W ncbr_mul
+    MOVE.L ncbr_v,D1
+    SUB.L D0,D1
+    MOVE.L ncbr_u0,D0
+    MOVE.L ncbr_du,D2
+    MOVE.L ncbr_sa,D3
+    MOVE.L ncbr_w,D4
+    MOVE.L ncbr_cnt,D5
+    MOVEA.L ncbr_dst,A1
+    ADDA.L ncbr_t0,A1
+    MOVEA.L ncbr_src,A2
+    ncbr_pix:                         ; d0 u, d1 v, d2 du, d3 sa, d4 W
+      MOVE.L D1,D6
+      SWAP D6                         ; v >> 16
+      MULU D4,D6                      ; * W
+      MOVE.L D0,D7
+      CLR.W D7
+      SWAP D7                         ; u >> 16
+      ADD.L D7,D6
+      MOVE.B 0(A2,D6.L),D7
+      BEQ.W ncbr_skip                 ; colour 0 = transparent
+        MOVE.B D7,(A1)
+      ncbr_skip:
+      ADDQ.L #1,A1
+      ADD.L D2,D0
+      SUB.L D3,D1
+    DBRA D5,ncbr_pix
+    ncbr_next:
+    MOVE.L ncbr_sa,D0                 ; next row: U + sa, V + ca
+    ADD.L D0,ncbr_u
+    MOVE.L ncbr_ca,D0
+    ADD.L D0,ncbr_v
+    MOVEQ #0,D0
+    MOVE.W chunkyWidth(PC),D0
+    ADD.L D0,ncbr_dst
+    SUBQ.L #1,ncbr_rows
+  BPL.W ncbr_row
+  ncbr_end:
 RTS
 
+; d0 = signed 8.8 value (|d0| <= 256), d2 = Zoom -> d0 = d0 * 65536 / Zoom
+; (truncated towards 0); changes d1, d7
+ncbr_fix:
+  MOVE.L D0,D7
+  BPL.W ncbr_fx1
+    NEG.L D0
+  ncbr_fx1:
+  MOVE.L D0,D1
+  DIVU D2,D1                          ; low: |d0| / Zoom, high: remainder
+  MOVEQ #0,D0
+  MOVE.W D1,D0
+  SWAP D0
+  CLR.W D1                            ; remainder << 16
+  DIVU D2,D1
+  MOVE.W D1,D0
+  TST.L D7
+  BPL.W ncbr_fx2
+    NEG.L D0
+  ncbr_fx2:
+RTS
+
+; d0 * d1 -> d0 (signed, |d0| < 65536); changes d1-d3
+ncbr_mul:
+  MOVE.L D0,D3
+  EOR.L D1,D3                         ; bit 31 = sign of the result
+  TST.L D0
+  BPL.W ncbr_ml1
+    NEG.L D0
+  ncbr_ml1:
+  TST.L D1
+  BPL.W ncbr_ml2
+    NEG.L D1
+  ncbr_ml2:
+  MOVE.L D1,D2
+  SWAP D2
+  MULU D0,D2                          ; |d0| * high word
+  SWAP D2
+  CLR.W D2
+  MULU D0,D1                          ; |d0| * low word
+  ADD.L D2,D1
+  MOVE.L D1,D0
+  TST.L D3
+  BPL.W ncbr_ml3
+    NEG.L D0
+  ncbr_ml3:
+RTS
+
+; for which t is 0 <= a + t * d <= lim - 1 ?  (like TM6Span in WCData)
+; d0 = a, d1 = d, d2 = lim -> d4 = t0, d5 = t1 (empty if t0 > t1);
+; quotients are limited to 2047; changes d0-d3, d6, d7
+ncbr_span:
+  SUBQ.L #1,D2                        ; m = lim - 1
+  TST.L D1
+  BPL.W ncbr_sp1
+    NEG.L D1                          ; d < 0: a = m - a, d = -d
+    NEG.L D0
+    ADD.L D2,D0
+  ncbr_sp1:
+  TST.L D1
+  BNE.W ncbr_sp3
+    TST.L D0                          ; d = 0: all or nothing
+    BMI.W ncbr_sp2
+    CMP.L D2,D0
+    BGT.W ncbr_sp2
+    MOVEQ #0,D4
+    MOVE.L #32767,D5
+    RTS
+  ncbr_sp2:
+    MOVEQ #1,D4
+    MOVEQ #0,D5
+    RTS
+  ncbr_sp3:
+  MOVEQ #0,D4                         ; t0 = 0 or (d - 1 - a) / d
+  TST.L D0
+  BPL.W ncbr_sp4
+    MOVE.L D1,D6
+    SUBQ.L #1,D6
+    SUB.L D0,D6
+    BSR.W ncbr_div
+    MOVE.L D7,D4
+  ncbr_sp4:
+  MOVEQ #-1,D5                        ; t1 = -1 or (m - a) / d
+  CMP.L D2,D0
+  BGT.W ncbr_sp5
+    MOVE.L D2,D6
+    SUB.L D0,D6
+    BSR.W ncbr_div
+    MOVE.L D7,D5
+  ncbr_sp5:
+RTS
+
+; d6 = N (>= 0), d1 = divisor (> 0) -> d7 = min(N / d1, 2047); changes d6
+ncbr_div:
+  MOVEM.L D0/D2-D3,-(A7)
+  MOVE.L D6,D3
+  MOVEQ #11,D0
+  LSR.L D0,D3
+  CMP.L D1,D3
+  BCS.W ncbr_dv1
+    MOVE.L #2047,D7                   ; quotient >= 2048
+    BRA.W ncbr_dv9
+  ncbr_dv1:
+  MOVEQ #0,D7
+  MOVEQ #10,D0
+  ncbr_dv2:
+    MOVE.L D6,D3
+    LSR.L D0,D3
+    CMP.L D1,D3
+    BCS.W ncbr_dv3
+      MOVE.L D1,D2
+      LSL.L D0,D2
+      SUB.L D2,D6
+      BSET D0,D7
+    ncbr_dv3:
+  DBRA D0,ncbr_dv2
+  ncbr_dv9:
+  MOVEM.L (A7)+,D0/D2-D3
+RTS
+
+; CosTable of Wing Commander CD32 ($2BDC2): floor(256 * cos a), a = 0..90
+ncbr_cos:
+  Dc.w 256,255,255,255,255,255,254,254,253,252,252,251,250,249,248,247
+  Dc.w 246,244,243,242,240,238,237,235,233,232,230,228,226,223,221,219
+  Dc.w 217,214,212,209,207,204,201,198,196,193,190,187,184,181,177,174
+  Dc.w 171,167,164,161,157,154,150,146,143,139,135,131,128,124,120,116
+  Dc.w 112,108,104,100,95,91,87,83,79,74,70,66,61,57,53,48
+  Dc.w 44,40,35,31,26,22,17,13,8,4,0
+
+; ---------------------------------------------------------------------------
+; NChunkyWidth [(#Buffer)] / NChunkyHeight [(#Buffer)] / NChunkyID [(#Buffer)]:
+;   size and memory of the current chunky buffer, or of the given one
+;   (from its list entry: +0 address, +4 width, +6 height, +8 size)
+; NChunkyUsed: number of the current buffer (set by NChunkyBuffer and
+;   NUseChunkyBuffer). 2026-11-13
+; ---------------------------------------------------------------------------
 .do_nchunkywidth:
   MOVEQ #0,D0
   MOVE.W chunkyWidth(PC),D0
 RTS
 
+.do_nchunkywidth2:                    ; d0: #Buffer
+  BSR.W setCurrentChunky
+  MOVEQ #0,D0
+  MOVE.W 4(A3),D0
+RTS
+
 .do_nchunkyheight:
   MOVEQ #0,D0
   MOVE.W chunkyHeight(PC),D0
+RTS
+
+.do_nchunkyheight2:                   ; d0: #Buffer
+  BSR.W setCurrentChunky
+  MOVEQ #0,D0
+  MOVE.W 6(A3),D0
+RTS
+
+.do_nchunkyid2:                       ; d0: #Buffer
+  BSR.W setCurrentChunky
+  MOVE.L A1,D0                        ; a1 = (a3) = address
+RTS
+
+.do_nchunkyused:
+  MOVEQ #0,D0
+  MOVE.W chunkyUsed(PC),D0
 RTS
 
 ; ---------------------------------------------------------------------------
@@ -1035,6 +1549,7 @@ RTS
 RTS
 
 .do_nusechunkybuffer:
+  MOVE.W D0,chunkyUsed
   BSR.W setCurrentChunky
 
   LEA ptr_chunky(PC),A0
@@ -1057,9 +1572,12 @@ RTS
   BSR.W setCurrentChunky
 
   CMPA.L #$00000000,A1 : BEQ.W LAB_000E
+    TST.L 8(A3)          ; size 0: memory of NChunkyBuffer ..., Address
+    BEQ.W LAB_000F       ; (not allocated here) -> only forget it
     MOVE.L 8(A3),D0      ; get size of current chunkyId
     ADDI.L #$00000008,D0 ; add the additional 8 bytes
     ALibJsr #globalfree
+  LAB_000F:
   MOVE.L #$00000000,(A3)
   LAB_000E:
 RTS
@@ -1243,3 +1761,28 @@ ncbs_h:       Dc.l 0        ;   ShapeHeight
 ncbs_y:       Dc.l 0        ;   Y
 ncbs_dh:      Dc.l 0        ;   DestHeight
 ncbs_tab:     Ds.w 1024     ;   shape column per visible pixel
+ncbr_src:     Dc.l 0        ; NChunkyBlitRot: shape
+ncbr_flip:    Dc.l 0        ;   1 = mirrored
+ncbr_w:       Dc.l 0        ;   ShapeWidth
+ncbr_x:       Dc.l 0        ;   X
+ncbr_y:       Dc.l 0        ;   Y
+ncbr_wl:      Dc.l 0        ;   ShapeWidth << 16
+ncbr_hl:      Dc.l 0        ;   ShapeHeight << 16
+ncbr_st:      Dc.l 0        ;   HotY
+ncbr_sl:      Dc.l 0        ;   HotX
+ncbr_ca:      Dc.l 0        ;   cos * 65536 / Zoom
+ncbr_sa:      Dc.l 0        ;   sin * 65536 / Zoom
+ncbr_nx:      Dc.l 0        ;   visible columns - 1
+ncbr_dx:      Dc.l 0        ;   xs - X
+ncbr_dy:      Dc.l 0        ;   ys - Y
+ncbr_rows:    Dc.l 0        ;   rows left - 1
+ncbr_dst:     Dc.l 0        ;   target row (+ xs)
+ncbr_u:       Dc.l 0        ;   U of the row (not mirrored)
+ncbr_v:       Dc.l 0        ;   V of the row
+ncbr_uu:      Dc.l 0        ;   u of the row
+ncbr_du:      Dc.l 0        ;   u step per pixel
+ncbr_t0:      Dc.l 0        ;   span start
+ncbr_t1:      Dc.l 0        ;   span end
+ncbr_cnt:     Dc.l 0        ;   pixels - 1
+ncbr_u0:      Dc.l 0        ;   u at the span start
+chunkyUsed:   Dc.w 0        ; number of the current buffer (NChunkyUsed)
