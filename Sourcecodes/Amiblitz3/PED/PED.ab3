@@ -14,7 +14,7 @@
 ; MakeSmallest    = 1
 ; FuncOptimize    = 1
 ; Version         = 3.14.0
-; NumberOfBuilds  = 3662
+; NumberOfBuilds  = 3663
 ; 
 ; Debugger
 ; -------------------------------------------------------
@@ -30,8 +30,8 @@
 ; 
 ; Editor
 ; -------------------------------------------------------
-; CursorLine      = 11972
-; CursorColumn    = 4
+; CursorLine      = 11963
+; CursorColumn    = 18
 ; LabelSearch     = "PED_detokenizetextas"
 ; LabelRemark     = 0
 ; LabelAll        = 1
@@ -4087,6 +4087,73 @@ Statement PED_CloseFile{fh.l}
     !log_PrintOut{"file already closed at " + Hex$(fh)}
   EndIf
 End Statement
+
+Function.b PED_IsTextFile{fname.s}
+  ;-- checks the beginning of a file whether it is a text file
+  ;-- tokenized sources (bb/bb2) contain zero bytes and tokens, for them only the file ids are checked
+  ;-- returns False for executables, object files, IFF pictures/sounds, icons, packed files,
+  ;-- archives and other binary files, True otherwise (also if the file can not be opened:
+  ;-- then the normal loading shows the error)
+  #ISTEXT_CHECKLEN = 1024
+
+  result.b = True
+  tokenized.b = False
+  fext.s = LCase$(dos_GetExt{fname})
+  If fext = "bb" OR fext = "bb2" Then tokenized = True
+
+  fh.l = Open_(&fname, #MODE_OLDFILE)
+  If fh
+    buf.l = AllocVec_(#ISTEXT_CHECKLEN, #MEMF_ANY)
+    If buf
+      num.l = Read_(fh, buf, #ISTEXT_CHECKLEN)
+
+      ;-- 1. known file ids
+      If num >= 4
+        magic.l = PeekL(buf)
+        If magic = $000003F3 Then result = False                    ; executable (HUNK_HEADER)
+        If magic = $000003E7 Then result = False                    ; object file (HUNK_UNIT)
+        If magic = $464F524D                                        ; "FORM": IFF, only FTXT is text
+          If num < 12
+            result = False
+          Else
+            If PeekL(buf + 8) <> $46545854 Then result = False      ; "FTXT"
+          EndIf
+        EndIf
+        If (magic & $FFFF0000) = $E3100000 Then result = False      ; .info icon
+        If magic = $50503230 Then result = False                    ; "PP20" PowerPacker
+        If magic = $58504B46 Then result = False                    ; "XPKF" XPK packed
+        If magic = $7F454C46 Then result = False                    ; ELF
+        If magic = $504B0304 Then result = False                    ; ZIP
+        If magic = $89504E47 Then result = False                    ; PNG
+        If magic = $47494638 Then result = False                    ; "GIF8"
+        If (magic & $FFFFFF00) = $FFD8FF00 Then result = False      ; JPEG
+      EndIf
+
+      ;-- 2. control characters (not for tokenized sources)
+      If result AND tokenized = False AND num > 0
+        badChars.l = 0
+        For i.l = 0 To num - 1
+          c.w = PeekB(buf + i) & $FF
+          If c < 32
+            If c = 0                                                ; zero byte: binary file
+              badChars = num : i = num
+            Else
+              If c <> 9 AND c <> 10 AND c <> 12 AND c <> 13 AND c <> 27 Then badChars + 1
+            EndIf
+          EndIf
+        Next
+        If badChars * 20 > num Then result = False                  ; more than 5% control characters
+      EndIf
+
+      FreeVec_ buf
+    EndIf
+    Close_ fh
+  EndIf
+
+  Function Return result
+End Function
+
+
 
 Function.l PED_OpenFile{ofname.s, accessmode.l, menuload.b}
 SHARED ped, pedconfig
@@ -9092,6 +9159,16 @@ Even
     EndIf
   EndIf
 
+  ; -- check that the file is a text file (not an executable, picture, ...)
+  If loadsourcefilename <> ""
+    If PED_IsTextFile{loadsourcefilename} = False
+      !log_PrintOut{"<" + loadsourcefilename + "> does not seem to be a text file",#log_warning}
+      If ask{!TRANS{"This file does not seem to be a text file!\\nDo you want to load it anyway?"},!TRANS{"Load|Cancel"}} = 0
+        Return
+      EndIf
+    EndIf
+  EndIf
+
   ; -- select tab, if source is already opened
   *fileEntry.sourceEntry = 0
   If loadchecktab = True
@@ -11972,10 +12049,8 @@ Return
             Else
               tmpStr = UnRight$(tmpStr,1)
             EndIf
-            tmpStr = Trim$(tmpStr)
-          Else
-            tmpStr = Trim$(tmpStr)
           EndIf
+          tmpStr = Trim$(tmpStr)
           Gosub label_add
         EndIf
       EndIf
