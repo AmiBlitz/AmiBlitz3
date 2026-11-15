@@ -14,7 +14,7 @@
 ; MakeSmallest    = 0
 ; FuncOptimize    = 0
 ; Version         = 0.0.0
-; NumberOfBuilds  = 35
+; NumberOfBuilds  = 36
 ; 
 ; Debugger
 ; -------------------------------------------------------
@@ -30,8 +30,8 @@
 ; 
 ; Editor
 ; -------------------------------------------------------
-; CursorLine      = 16
-; CursorColumn    = 55
+; CursorLine      = 191
+; CursorColumn    = 1
 ; LabelSearch     = ""
 ; LabelRemark     = 0
 ; LabelAll        = 0
@@ -90,6 +90,16 @@
 ; several chunky-to-planar (c2p) methods. The frame rate of
 ; the selected method is shown in the top line.
 ;
+; In front of the stars a small 64 x 64 shape is drawn twice:
+;   left  : NChunkyBlitScaled - width and height pulse
+;           independently, DestWidth < 0 mirrors the shape
+;   right : NChunkyBlitRot    - rotated around its centre,
+;           zoom pulses between 0.5 and 1.5, ShapeWidth < 0
+;           mirrors the shape before rotating
+; Both animations run on the vertical blank counter, so their
+; speed does not depend on the frame rate. The current values
+; are shown in the bottom line.
+;
 ;   left mouse button  : next c2p method
 ;   right mouse button : quit
 ;
@@ -111,19 +121,26 @@ OPTIMIZE 5 : SYNTAX 4
 #FOCUS  = 200                         ; projection: x * #FOCUS / z
 #ISHIFT = 12                          ; fixed point bits of the reciprocal table
 #TOP    = 10                          ; status line height (not used by stars)
+#BOTTOM = #H - 9                      ; value line at the bottom (not used by stars)
+#SHPW   = 64                          ; demo shape for scaling / rotation
+#SHPH   = 64
+#SCX    = 80                          ; centre of the scaled shape
+#RCX    = 240                         ; centre of the rotated shape
+#DCY    = 104                         ; common y centre of both
 
 Dim stx.l(#NSTARS - 1)
 Dim sty.l(#NSTARS - 1)
 Dim stz.l(#NSTARS - 1)
 Dim inv.l(#ZMAX)                      ; inv(z) = (#FOCUS << #ISHIFT) / z
-Dim mname$(4)
+Dim sint.l(359)                       ; sint(a) = 256 * sin(a degrees)
+Dim mname$(2)
 mname$(0) = "c2p040_320_200"
 mname$(1) = "c2pBitMapRows"
-mname$(2) = "NChunkyToBitmapV39"
-mname$(3) = "NChunkyToBitmapV40"
-mname$(4) = "WriteChunkyPixels_"
+mname$(2) = "NChunkyToBitmap"
 
 vbl.l = 0                             ; vertical blank counter (1/50 s), see SetInt 5
+shp.l = 0                             ; address of the demo shape (#SHPW x #SHPH bytes)
+info$ = ""                            ; values for the bottom line
 
 ; ---------------------------------------------------------
 ; place star i at a random position (far = 1: at the back)
@@ -154,7 +171,7 @@ Statement DrawStars{}
     iz.l = inv(z)                      ; multiply by the reciprocal instead of dividing
     px.l = #CX + ((stx(i) * iz) ASR #ISHIFT)
     py.l = #CY + ((sty(i) * iz) ASR #ISHIFT)
-    If (px >= 0) AND (px < #W - 1) AND (py >= #TOP) AND (py < #H - 1)
+    If (px >= 0) AND (px < #W - 1) AND (py >= #TOP) AND (py < #BOTTOM)
       c.l = 255 - z / 4                ; near = bright
       If c < 24 Then c = 24
       If z < 256                       ; near stars: 2 x 2 pixels
@@ -168,6 +185,78 @@ Statement DrawStars{}
       NewStar{i, 1}                    ; left the screen: back to the start
     EndIf
   Next
+End Statement
+
+; ---------------------------------------------------------
+; build the demo shape: a disc with a ring, an arrow pointing
+; up and a flag on its right side (so mirroring is visible).
+; Bytes = 0 are transparent for NChunkyBlitScaled / BlitRot.
+; ---------------------------------------------------------
+Statement MakeShape{}
+  SHARED shp
+  For y.l = 0 To #SHPH - 1
+    For x.l = 0 To #SHPW - 1
+      dx.l = x * 2 - (#SHPW - 1)         ; doubled distance to the centre
+      dy.l = y * 2 - (#SHPH - 1)
+      r2.l = dx * dx + dy * dy
+      c.l = 0                            ; outside: transparent
+      If r2 < 64 * 64
+        If ((x LSR 3) + (y LSR 3)) AND 1   ; checker board inside the disc
+          c = 70
+        Else
+          c = 40
+        EndIf
+        If r2 >= 56 * 56 Then c = 255    ; ring
+        hw.l = (y - 6) / 2               ; arrow head, tip at the top
+        If (y >= 6) AND (y < 30) AND (dx >= -hw * 2) AND (dx <= hw * 2) Then c = 220
+        If (y >= 30) AND (y < 54) AND (dx >= -9) AND (dx <= 9) Then c = 170
+        If (x >= 40) AND (x < 50) AND (y >= 32) AND (y < 42) Then c = 120   ; flag
+      EndIf
+      Poke.b shp + y * #SHPW + x, c
+    Next
+  Next
+End Statement
+
+; ---------------------------------------------------------
+; scaling and rotation demo, drawn in front of the stars
+; ---------------------------------------------------------
+Statement DrawDemo{}
+  SHARED shp, sint(), vbl, info$
+  t.l = vbl
+
+  ;-- NChunkyBlitScaled: width and height pulse with different speeds,
+  ;   every other width cycle the shape is mirrored (DestWidth < 0)
+  aw.l = (t * 3) MOD 360
+  ah.l = (t * 2) MOD 360
+  dw.l = 64 + ((sint(aw) * 44) ASR 8)    ; 20 .. 108 pixels
+  dh.l = 64 + ((sint(ah) * 28) ASR 8)    ; 36 .. 92 pixels
+  sx.l = #SCX - dw / 2                   ; keep the centre in place
+  sy.l = #DCY - dh / 2
+  If ((t * 3 + 90) / 360) AND 1 Then dw = -dw   ; mirrored, switches at the smallest width
+  sw.l = #SHPW
+  sh.l = #SHPH
+  NChunkyBlitScaled sw, sh, shp, sx, sy, dw, dh
+
+  ;-- NChunkyBlitRot: angle in whole degrees, zoom 8.8 (256 = 1:1),
+  ;   the hot spot (shape centre) is placed at #RCX, #DCY
+  ang.l = (t * 2) MOD 360
+  az.l = (t * 5 / 2) MOD 360
+  zoom.l = 256 + ((sint(az) * 128) ASR 8)  ; 128 .. 384 = 0.5 .. 1.5
+  hot.l = ((#SHPW / 2) LSL 16) + (#SHPH / 2)
+  angzoom.l = (ang LSL 16) + zoom
+  rw.l = #SHPW
+  If (t / 400) AND 1 Then rw = -rw       ; mirrored every 8 seconds
+  rx.l = #RCX
+  ry.l = #DCY
+  NChunkyBlitRot rw, sh, shp, rx, ry, hot, angzoom
+
+  ;-- values for the bottom line (printed after the c2p)
+  m$ = " "
+  adw.l = dw
+  If dw < 0 Then m$ = "M" : adw = -dw
+  r$ = " "
+  If rw < 0 Then r$ = "M"
+  info$ = "Scaled " + Str$(adw) + "x" + Str$(dh) + m$ + "  Rot " + Str$(ang) + Chr$(176) + " z" + Str$((zoom * 100) ASR 8) + "% " + r$ + "   "
 End Statement
 
 ; *********************************************************
@@ -199,6 +288,20 @@ For i = 0 To #NSTARS - 1
   NewStar{i, 0}
 Next
 
+; sine table in 8.8 fixed point, so the main loop needs no floats
+For i = 0 To 359
+  sint(i) = Int(Sin(i * 3.14159 / 180) * 256)
+Next
+
+; demo shape for NChunkyBlitScaled / NChunkyBlitRot
+shp = AllocMem(#SHPW * #SHPH, #MEMF_CLEAR)
+If shp = 0
+  Free Screen 0
+  FreeMem *BitmapPtr, bmsize
+  End
+EndIf
+MakeShape{}
+
 ; reciprocal table: x * #FOCUS / z = (x * inv(z)) ASR #ISHIFT
 ; (|x| <= 4 * #W, so x * inv(1) still fits into a long)
 inv(0) = 0
@@ -220,6 +323,7 @@ quit.l = 0
 Repeat
   NChunkyCls 0
   DrawStars{}
+  DrawDemo{}
 
   ;-- do the chunky to planar conversion
   Select chunkymethod
@@ -251,9 +355,10 @@ Repeat
     frames = 0
     t0 = vbl
   EndIf
+
   Colour 255, 0
-  Locate 0, 0
-  Print Str$(chunkymethod), ": ", mname$(chunkymethod), "  ", fps$, " fps   "
+  Locate 0, 0 : Print Str$(chunkymethod), ": ", mname$(chunkymethod), "  ", fps$, " fps   "
+  Locate 0, 24 : Print info$
 
   ;-- mouse: left = next method, right = quit
   mb.l = Joyb(0)
@@ -270,10 +375,8 @@ Repeat
   If mb = 2 Then quit = 1
 Until quit
 
-While Joyb(0) <> 0
-  VWait
-Wend
 ClrInt 5
 Free Screen 0
 FreeMem *BitmapPtr, bmsize
+FreeMem shp, #SHPW * #SHPH
 End
