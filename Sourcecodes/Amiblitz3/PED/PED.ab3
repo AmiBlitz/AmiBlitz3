@@ -2382,42 +2382,34 @@ SHARED pedconfig, *preProcessor.preprocessor
 End Function
 
 Function.w PED_GetWordBeginPos{text$, textX.w, removechars.b, @disablePreProc.b}
-SHARED pedconfig, *preProcessor.preprocessor
+  ;-- returns the position of the first character of the word at textX, -1 if there is no word
+  ;-- The position is always searched here: the preprocessor (preproc_CropToken) only returns
+  ;-- the word, not its position, so before textX was returned unchanged with the preprocessor.
+  ;-- disablePreProc is not needed any more, it is kept for compatibility.
 
   tlen.w = FLen(text$)
   If (tlen < 2) OR (tlen < textX) Then Function Return -1
   If Mid$(text$,textX+1,1) = " " Then Function Return -1
 
-  If pedconfig\usePreProcessor AND (NOT disablePreProc)
-    !log_PrintOut{"using preprocessor to find string in source: " + text$}
-    result.s = preproc_CropToken{*preProcessor, text$, textX}                         ; works without loaded tokens to
-  Else
-    Repeat
-      textX - 1
-    Until (textX <= 0) OR PED_IsWordDelimiter{PeekB(&text$ + textX), removechars}
-    If textX > 0 Then textX + 1 Else textX = 0
-  EndIf  
+  Repeat
+    textX - 1
+  Until (textX <= 0) OR PED_IsWordDelimiter{PeekB(&text$ + textX), removechars}
+  If textX > 0 Then textX + 1 Else textX = 0
   Function Return textX
 End Function
 
 Function.w PED_GetWordEndPos{text$, textX.w, removechars.b, @disablePreProc.b}
-SHARED pedconfig, *preProcessor.preprocessor
+  ;-- returns the position of the last character of the word at textX, -1 if there is no word
+  ;-- (always searched here, see PED_GetWordBeginPos)
 
   tlen.w = FLen(text$)
   If (tlen < 2) OR (tlen < textX) Then Function Return -1
   If Mid$(text$,textX+1,1) = " " Then Function Return -1
 
-  If pedconfig\usePreProcessor AND (NOT disablePreProc)
-    !log_PrintOut{"using preprocessor to find string in source: " + text$}
-    result.s = preproc_CropToken{*preProcessor, text$, textX}                         ; works without loaded tokens to
-  Else
-    ;!log_PrintOut{text$ + "  " + Str$(textX) + "  " + Str$(tlen)}
-    Repeat
-      textX + 1
-    Until (textX >= tlen) OR PED_IsWordDelimiter{PeekB(&text$ + textX), removechars}
-    ;If textX <> tlen Then 
-    textX - 1
-  EndIf
+  Repeat
+    textX + 1
+  Until (textX >= tlen) OR PED_IsWordDelimiter{PeekB(&text$ + textX), removechars}
+  textX - 1
   Function Return textX
 End Function
 
@@ -3504,6 +3496,51 @@ SHARED ped, pedconfig
   ;!log_HexDump{ped\ptrTextbufferHighlight,32}
   Function Return True
 End Function
+Function.w PED_DisplayLineLength{lineaddr.l}
+SHARED ped
+  ;-- returns the length of the tokenized line at lineaddr as it is displayed, without
+  ;-- creating a detokenized string (counts like PED_Detokenize2Printbuffer: token names
+  ;-- from the token info table, strings and remarks are counted as they are)
+  len.w = 0
+  i.l = 0
+  Repeat
+    curChar.b = PeekB(lineaddr + i)
+    If curChar = 0
+      ;-- end of the line
+    Else
+      If curChar = @";"
+        ;-- remark: the rest of the line
+        While PeekB(lineaddr + i) : len + 1 : i + 1 : Wend
+        curChar = 0
+      Else
+        If curChar BitTst 7
+          ;-- token: length of its name
+          _token.l = PeekW(lineaddr + i) AND $7FFF
+          tokInfo.b = PeekB(ped\tokenInfo + _token)
+          If tokInfo = 0 Then tokInfo = PED_CacheToken{_token}
+          If tokInfo
+            len + (tokInfo AND $7F)
+          Else
+            len + FLen(PED_GetTokenName{_token})                  ; unknown token: "????Lib"
+          EndIf
+          i + 2
+        Else
+          If curChar = $22
+            ;-- string: up to and including the closing quote (tokens are not possible inside)
+            len + 1 : i + 1
+            While PeekB(lineaddr + i) AND (PeekB(lineaddr + i) <> $22) : len + 1 : i + 1 : Wend
+            If PeekB(lineaddr + i) Then len + 1 : i + 1
+          Else
+            len + 1 : i + 1
+          EndIf
+        EndIf
+      EndIf
+    EndIf
+  Until curChar = 0
+  If len > #MAX_Columns Then len = #MAX_Columns
+  Function Return len
+End Function
+
 
 
 ;--WIP
@@ -5633,8 +5670,8 @@ USEPATH ped\ptrCurrentSourceData
     \Column = 0
 
   Case #LINE_END
-    strline.s = PED_Detokenize{\CurrentSourceLine}
-    \Column = FLen(strline)
+    ;-- displayed length of the line, without detokenizing it into a string
+    \Column = PED_DisplayLineLength{\CurrentSourceLine + 9}
     PED_CalculateColumnsOffset{}
     ;!log_PrintOut{"set new cursor column to: " + Str$(\ColumnsOffset + \Column)}
   Case #LINE_NOCHANGE  
