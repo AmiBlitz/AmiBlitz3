@@ -2303,13 +2303,28 @@ End Statement
 
 
 Function.b CheckChr{char.s, table.s}
-  For i.b = 1 To FLen(table)
-    If char = Mid$(table,i,1)
-      Pop If : Pop For
-      Function Return True
-    End If
-  Next i
-  Function Return False
+  ;-- True if the (first) character of char is contained in table, False for an empty char
+  ;-- (the tables only contain punctuation, so CaseSense does not matter)
+  If PeekB(&char) = 0 Then Function Return False
+  Function Return (Instr(table, Left$(char, 1)) > 0)
+End Function
+
+Function.b PED_IsWordDelimiter{c.w, removechars.b}
+  ;-- True if the character c is a space or (removechars = True) one of the characters
+  ;-- that separate words: . , = - + & ! | ( ) { } [ ] < > and the quote
+  result.b = False
+  If c = @" "
+    result = True
+  Else
+    If removechars AND (c <> 0)
+      p.l = ?ped_worddelimiters
+      While PeekB(p) AND (result = False)
+        If PeekB(p) = c Then result = True
+        p + 1
+      Wend
+    EndIf
+  EndIf
+  Function Return result
 End Function
 
 Function.s PED_GetWordAtPos{text$, textX.w, removechars.b, @disablePreProc.b}
@@ -2326,25 +2341,17 @@ SHARED pedconfig, *preProcessor.preprocessor
     !log_PrintOut{"using preprocessor to find string in source: " + text$}
     result.s = preproc_CropToken{*preProcessor, text$, textX}                         ; works without loaded tokens to
   Else
-    If removechars Then checklist.s = " .,+-=&!|(){}[]<>\\22" Else checklist = " "
-
-    result.s = "" : char.s = ""
-    nextpos.w = textX
-    backpos.w = textX - 1
-
-    Repeat
-      result.s = char + result
-      char = Mid$(text$, backpos, 1)
-      backpos - 1
-    Until CheckChr{char,checklist} OR (backpos < 0)
-
-
-    char = ""
-    Repeat
-      result = result + char
-      char = Mid$(text$,nextpos,1)
-      nextpos + 1
-    Until CheckChr{char,checklist} OR (nextpos > (tlen+1))
+    ;-- search the word borders directly in the string and copy the word once
+    ;-- (before, the word was built character by character with Mid$)
+    wordStart.w = textX - 1                                        ; 0-based position of the cursor
+    While wordStart > 0 AND (PED_IsWordDelimiter{PeekB(&text$ + wordStart - 1), removechars} = False)
+      wordStart - 1
+    Wend
+    wordEnd.w = textX - 1
+    While wordEnd < tlen AND (PED_IsWordDelimiter{PeekB(&text$ + wordEnd), removechars} = False)
+      wordEnd + 1
+    Wend
+    result.s = Mid$(text$, wordStart + 1, wordEnd - wordStart)
   EndIf
 
   Function Return Trim$(result)
@@ -2361,13 +2368,10 @@ SHARED pedconfig, *preProcessor.preprocessor
     !log_PrintOut{"using preprocessor to find string in source: " + text$}
     result.s = preproc_CropToken{*preProcessor, text$, textX}                         ; works without loaded tokens to
   Else
-    If removechars Then checklist.s = " .,=-+&!|(){}[]<>\\22" Else checklist = " "
     Repeat
       textX - 1
-      char.s = Mid$(text$, textX+1, 1)
-      ;!log_PrintOut{char + "  " + Str$(textX)}
-    Until CheckChr{char,checklist} OR (textX = 0)
-    If textX <> 0 Then textX + 1
+    Until (textX <= 0) OR PED_IsWordDelimiter{PeekB(&text$ + textX), removechars}
+    If textX > 0 Then textX + 1 Else textX = 0
   EndIf  
   Function Return textX
 End Function
@@ -2383,13 +2387,10 @@ SHARED pedconfig, *preProcessor.preprocessor
     !log_PrintOut{"using preprocessor to find string in source: " + text$}
     result.s = preproc_CropToken{*preProcessor, text$, textX}                         ; works without loaded tokens to
   Else
-    If removechars Then checklist.s = " .,=-+&!|(){}[]<>\\22" Else checklist = " "
-    !log_PrintOut{text$ + "  " + Str$(textX) + "  " + Str$(tlen)}
+    ;!log_PrintOut{text$ + "  " + Str$(textX) + "  " + Str$(tlen)}
     Repeat
       textX + 1
-      char.s = Mid$(text$, textX+1, 1)
-      ;!log_PrintOut{char + "  " + Str$(textX)}
-    Until CheckChr{char,checklist} OR (textX = tlen)
+    Until (textX >= tlen) OR PED_IsWordDelimiter{PeekB(&text$ + textX), removechars}
     ;If textX <> tlen Then 
     textX - 1
   EndIf
@@ -6253,9 +6254,8 @@ End Statement
 Function.w PED_SearchString{searchStr.s, casesensitive.b, startpos.w, *currentLine.sourceLine}
 SHARED ped
  
-  strline.s = Peek.s(*currentLine + 9)
-  If FLen(strline) = 0 Then Function Return 0
-  strline = PED_DetokenizeText{strline}
+  If PeekB(*currentLine + 9) = 0 Then Function Return 0         ; empty line: no string copy needed
+  strline.s = PED_DetokenizeText{Peek.s(*currentLine + 9)}
   ;!log_PrintOut{"searching for [" + searchStr +"] in >> " + strline}
 
   If casesensitive Then CaseSense True Else CaseSense False
@@ -6266,12 +6266,14 @@ Function.b PED_ReplaceString{search.s, replacement.s, *currentLine.sourceLine}
 SHARED ped,sourceWindow
 
   success.b = False
+  If PeekB(*currentLine + 9) = 0 Then Function Return False      ; empty line
 
-  tmpX.w = PED_SearchString{search, 0, 1, *currentLine}
-  If tmpX > 0
+  ;-- detokenize the line only once for searching and replacing
+  ;-- (before, the search was always case insensitive and the line was detokenized twice)
+  strline.s = PED_DetokenizeText{Peek.s(*currentLine + 9)}
+  If ped\caseSensitive Then CaseSense True Else CaseSense False
+  If Instr(strline, search) > 0
     ;!log_PrintOut{"[" + search + "] found in line, replacing with [" + replacement + "]"}
-    strline.s = Peek.s(*currentLine + 9)
-    strline = PED_DetokenizeText{strline}
     replacedline.s = Replace$(strline, search, replacement)
     replacedline.s = PED_TokenizeText{replacedline}
     If FLen(replacedline) > #MAX_Columns Then replacedline = Left$(replacedline,#MAX_Columns)
@@ -11386,9 +11388,7 @@ RTS
     error{"null-pointer in com_detokenizeLine !"}
   Else
     tmpStringVar.s = PED_DetokenizeText{Peek.s(*strptr)}
-    For i = 0 To FLen(tmpStringVar) - 1
-      PokeB *destptr + i, PeekB(&tmpStringVar + i)
-    Next i
+    PED_CopyBytes{&tmpStringVar, *destptr, FLen(tmpStringVar)}   ; without terminating zero, as before
   EndIf
   !asm
   !stack2regs
@@ -17300,6 +17300,8 @@ CEND
 .DECLARATIONS
 wzgui:                IncBin "ped.wizard"
 
+                      Even
+ped_worddelimiters:   Dc.b ".,=-+&!|(){}[]<>",$22,0  ; word delimiters of PED_IsWordDelimiter (besides the space)
                       Even
 detokasm_buf:         Dcb.b 512,0                ; result buffer of PED_DetokenizeTextASM
 detokasm_unknown:     Dc.b "????Lib",0           ; text for unknown tokens (PED_DetokenizeTextASM)
