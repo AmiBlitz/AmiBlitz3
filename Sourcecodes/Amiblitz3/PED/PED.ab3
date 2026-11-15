@@ -5866,6 +5866,76 @@ SHARED ped, pedconfig
 End Function
 
 
+Statement PED_MoveSourceLine{direction.b}
+SHARED ped
+USEPATH ped\ptrCurrentSourceData
+  ;-- moves the current source line one line down (direction > 0) or up (direction < 0),
+  ;-- the cursor moves with it
+  *currentLine.sourceLine = \CurrentSourceLine
+  actualLine.l = \DisplayLineOffset + \DisplayLine
+
+  ;-- the line the current line is exchanged with
+  If direction > 0
+    *otherLine.sourceLine = *currentLine\nextLine
+    If actualLine >= \TotalLines Then *otherLine = 0
+  Else
+    *otherLine = *currentLine\previousLine
+    If actualLine <= 0 Then *otherLine = 0
+  EndIf
+  If *otherLine = 0
+    !log_PrintOut{"no line to exchange with, can not move the line."}
+    Statement Return
+  EndIf
+
+  ;-- the line to append the current line to (0 = it becomes the first line)
+  If direction > 0
+    *appendAfter.sourceLine = *otherLine
+  Else
+    *appendAfter = *otherLine\previousLine
+  EndIf
+
+  If PED_CutSourceLine{*currentLine} = False
+    !log_PrintOut{"*** cut not successfull ***"}
+    Statement Return
+  EndIf
+  If PED_AppendSourceLine{*appendAfter, *currentLine} = False
+    !log_PrintOut{"*** append not successfull ***"}
+    Statement Return
+  EndIf
+
+  PED_CursorOff{}
+  ;-- print the exchanged line at the old position
+  \CurrentSourceLine = *otherLine
+  PED_PrintCurrentSourceLine{True}
+
+  ;-- print the current line at its new position, scroll if necessary
+  \CurrentSourceLine = *currentLine
+  If direction > 0
+    If PED_IncreaseDisplayLine{} = 1 Then PED_ScrollVertical{#SCROLL_UP}
+  Else
+    If PED_DecreaseDisplayLine{} = 1 Then PED_ScrollVertical{#SCROLL_DOWN}
+  EndIf
+  PED_PrintCurrentSourceLine{True}
+  PED_CursorOn{}
+  PED_UpdateStatusArea{#STATUS_SCROLLERS}
+End Statement
+
+
+Statement PED_SetMouseBlockEnd{endX.l, endY.l}
+SHARED ped
+USEPATH ped\ptrCurrentSourceData
+  ;-- sets the end of the mouse selection and makes the selection the current block
+  \LinePosEndX = endX
+  \LinePosEndY = endY
+
+  \BlockStartX = \LinePosStartX
+  \BlockStartY = \LinePosStartY
+  \BlockEndX   = \LinePosEndX
+  \BlockEndY   = \LinePosEndY
+  PED_NormalizeBlockmarkDimensions{}
+End Statement
+
+
 #BLOCKOP_COMMENT   = 0
 #BLOCKOP_UNCOMMENT = 1
 #BLOCKOP_TAB       = 2
@@ -9495,30 +9565,24 @@ Return
 Return
 
 .read_tempprefs:
-  If PeekL(?comFunc_ReadXtraFile) <> 0
-    tmpStringVar = "T:PED_" + Hex$(ped\currentSourceEntry) + ".xtra"
-    tpfhandle.l = Open_(&tmpStringVar, #MODE_OLDFILE)
-    If tpfhandle <> 0
-      !log_PrintOut{"reading xtrafile <" + tmpStringVar + ">"}
-      GetD0 PeekL(?comFunc_ReadXtraFile) : MOVE.l d0,-(a7)
-      GetD0 tpfhandle : MOVE.l d0,-(a7)
-      !asm
-      MOVE.l (a7)+,D7
-      MOVEA.l (a7)+,A5
-      JSR (A5)
-      !basic
-      Close_ tpfhandle
-    EndIf
-  EndIf
+  xtraFunc.l = PeekL(?comFunc_ReadXtraFile) : xtraMode.l = #MODE_OLDFILE
+  Gosub call_xtrafile
 Return
 
 .save_tempprefs:
-  If PeekL(?comFunc_WriteXtraFile) <> 0
+  xtraFunc.l = PeekL(?comFunc_WriteXtraFile) : xtraMode.l = #MODE_NEWFILE
+  Gosub call_xtrafile
+Return
+
+.call_xtrafile:
+  ;-- reads (xtraMode = #MODE_OLDFILE) or writes (#MODE_NEWFILE) the temporary xtra file
+  ;-- of the current source via the compiler function xtraFunc
+  If xtraFunc <> 0
     tmpStringVar.s = "T:PED_" + Hex$(ped\currentSourceEntry) + ".xtra"
-    tpfhandle.l = Open_(&tmpStringVar, #MODE_NEWFILE)
+    tpfhandle.l = Open_(&tmpStringVar, xtraMode)
     If tpfhandle <> 0
-      !log_PrintOut{"writing xtrafile for " + Peek.s(&ped\ptrCurrentSourceData\SourceName) + " <" + tmpStringVar + ">"}
-      GetD0 PeekL(?comFunc_WriteXtraFile) : MOVE.l d0,-(a7)
+      !log_PrintOut{"xtrafile <" + tmpStringVar + ">, mode " + Str$(xtraMode)}
+      GetD0 xtraFunc : MOVE.l d0,-(a7)
       GetD0 tpfhandle : MOVE.l d0,-(a7)
       !asm
       MOVE.l (a7)+,D7
@@ -10057,70 +10121,11 @@ Return
 Return
 
 .movelinedown: ; move the current source line down, not just the cursor
-  *currentLine.sourceLine = ped\ptrCurrentSourceData\CurrentSourceLine
-  *nextLine.sourceLine = *currentLine\nextLine
-  
-  actualLine.l = ped\ptrCurrentSourceData\DisplayLineOffset + ped\ptrCurrentSourceData\DisplayLine
-  If (actualLine < ped\ptrCurrentSourceData\TotalLines) AND (*nextLine <> 0) ; if no nextline, we cannot move down
-    If PED_CutSourceLine{*currentLine}
-      If PED_AppendSourceLine{*nextLine, *currentLine}
-        ;f1.s = PED_Detokenize{ped\ptrCurrentSourceData\FirstSourceLine}
-        ;!log_PrintOut{"f1: " + Left$(f1,20)}
-
-        PED_CursorOff{}
-        ;-- print the line that has to be moved up
-        ped\ptrCurrentSourceData\CurrentSourceLine = *currentLine\previousLine
-        PED_PrintCurrentSourceLine{True}
-
-        ;-- print the current line one line down
-        ped\ptrCurrentSourceData\CurrentSourceLine = *currentLine
-        If PED_IncreaseDisplayLine{} = 1 ;-- check if text is has to be scrolled      
-          PED_ScrollVertical{#SCROLL_UP}
-        EndIf
-        PED_PrintCurrentSourceLine{True}
-        PED_CursorOn{}
-        PED_UpdateStatusArea{#STATUS_SCROLLERS}
-      Else
-        !log_PrintOut{"*** append not successfull ***"}      
-      EndIf
-    Else
-      !log_PrintOut{"*** cut not successfull ***"}
-    EndIf
-  Else
-    !log_PrintOut{"no alt-cursor down available."}
-  EndIf
+  PED_MoveSourceLine{1}
 Return
 
 .movelineup: ; move the current source line up, not just the cursor
-  *currentLine.sourceLine = ped\ptrCurrentSourceData\CurrentSourceLine
-  *prevLine.sourceLine = *currentLine\previousLine
-
-  actualLine.l = ped\ptrCurrentSourceData\DisplayLineOffset + ped\ptrCurrentSourceData\DisplayLine
-  If (actualLine > 0) AND (*prevLine <> 0) ; if no previousline, we cannot move up
-    If PED_CutSourceLine{*currentLine}
-      If PED_AppendSourceLine{*prevLine\previousLine, *currentLine}
-        PED_CursorOff{}
-        ;-- print the line that has to be moved down
-        ped\ptrCurrentSourceData\CurrentSourceLine = *currentLine\nextLine
-        PED_PrintCurrentSourceLine{True}
-
-        ;-- print the current line one line up
-        ped\ptrCurrentSourceData\CurrentSourceLine = *currentLine
-        If PED_DecreaseDisplayLine{} = 1 ;-- check if text is has to be scrolled      
-          PED_ScrollVertical{#SCROLL_DOWN}
-        EndIf
-        PED_PrintCurrentSourceLine{True}
-        PED_CursorOn{}
-        PED_UpdateStatusArea{#STATUS_SCROLLERS}  
-      Else
-        !log_PrintOut{"*** append not successfull ***"}
-      EndIf
-    Else
-      !log_PrintOut{"*** cut not successfull ***"}
-    EndIf
-  Else
-    !log_PrintOut{"no alt-cursor up available."}
-  EndIf
+  PED_MoveSourceLine{-1}
 Return
 
 .menu_markindent:
@@ -11036,15 +11041,7 @@ Return
 USEPATH ped\ptrCurrentSourceData
   tmpY.l = \DisplayLineOffset + sourceWindow\visibleLines - 1
   If tmpY < \TotalLines - 1
-    ;-- update the block
-    \LinePosEndX = tmpX
-    \LinePosEndY = tmpY
-
-    \BlockStartX = \LinePosStartX
-    \BlockStartY = \LinePosStartY
-    \BlockEndX   = \LinePosEndX
-    \BlockEndY   = \LinePosEndY
-    PED_NormalizeBlockmarkDimensions{}
+    PED_SetMouseBlockEnd{tmpX, tmpY}                     ;-- update the block
 
     Repeat
       If \CurrentSourceLine\nextLine Then \CurrentSourceLine = \CurrentSourceLine\nextLine
@@ -11059,15 +11056,7 @@ Return
 USEPATH ped\ptrCurrentSourceData
   tmpY.l = \DisplayLineOffset - 1
   If tmpY => 0
-    ;-- update the block
-    \LinePosEndX = tmpX
-    \LinePosEndY = tmpY
-
-    \BlockStartX = \LinePosStartX
-    \BlockStartY = \LinePosStartY
-    \BlockEndX   = \LinePosEndX
-    \BlockEndY   = \LinePosEndY
-    PED_NormalizeBlockmarkDimensions{}
+    PED_SetMouseBlockEnd{tmpX, tmpY}                     ;-- update the block
     
     Repeat
       If \CurrentSourceLine\previousLine Then \CurrentSourceLine = \CurrentSourceLine\previousLine
@@ -11083,14 +11072,7 @@ Return
 USEPATH ped\ptrCurrentSourceData
   tmpX = \ColumnsOffset + sourceWindow\visibleColumns + sourceWindow\scrollSize
   If tmpX < #MAX_Columns
-    \LinePosEndX = tmpX
-    \LinePosEndY = tmpY
-
-    \BlockStartX = \LinePosStartX
-    \BlockStartY = \LinePosStartY
-    \BlockEndX   = \LinePosEndX
-    \BlockEndY   = \LinePosEndY
-    PED_NormalizeBlockmarkDimensions{}
+    PED_SetMouseBlockEnd{tmpX, tmpY}                     ;-- update the block
 
     \ColumnsOffset + sourceWindow\scrollSize
 
@@ -11102,14 +11084,7 @@ Return
 USEPATH ped\ptrCurrentSourceData
   tmpX = \ColumnsOffset - sourceWindow\scrollSize
   If tmpX > 0
-    \LinePosEndX = tmpX
-    \LinePosEndY = tmpY
-
-    \BlockStartX = \LinePosStartX
-    \BlockStartY = \LinePosStartY
-    \BlockEndX   = \LinePosEndX
-    \BlockEndY   = \LinePosEndY
-    PED_NormalizeBlockmarkDimensions{}
+    PED_SetMouseBlockEnd{tmpX, tmpY}                     ;-- update the block
 
     \ColumnsOffset - sourceWindow\scrollSize    
     PED_ScrollHorizontal{#SCROLL_RIGHT}
@@ -11219,11 +11194,7 @@ USEPATH ped\ptrCurrentSourceData
   ;-- if a block is marked, then quit routine
   If (\LinePosStartX <> \LinePosEndX) OR (\LinePosStartY <> \LinePosEndY)
       !log_PrintOut{"End of block selection, redraw the source, new column: " + Str$(\Column)}
-      \BlockStartX = \LinePosStartX
-      \BlockStartY = \LinePosStartY
-      \BlockEndX = \LinePosEndX
-      \BlockEndY = \LinePosEndY
-      PED_NormalizeBlockmarkDimensions{}
+      PED_SetMouseBlockEnd{\LinePosEndX, \LinePosEndY}
       !log_PrintOut{Str$(\BlockStartX) + ", " + Str$(\BlockStartY)  + " - " + Str$(\BlockEndX) + ", " + Str$(\BlockEndY)}      
       PED_RedrawSource{}
       PED_UpdateStatusArea{#STATUS_SCROLLERS}
@@ -12408,6 +12379,49 @@ Return
 Return
 
 
+Function.l PED_NewSysImage{which.l, syssize.l}
+SHARED sourceWindow
+  ;-- creates a system image (arrows etc.) for the source window border
+  Function Return NewObjectA_(0,"sysiclass",Tags(@@
+    #SYSIA_Which    ,which,@@
+    #SYSIA_Size     ,syssize,@@
+    #SYSIA_DrawInfo ,sourceWindow\drawinfo,@@
+    #TAG_END        ,0))
+End Function
+
+
+Function.l PED_NewArrowButton{image.l, gadgetID.l, prevGadget.l, xBase.l, xSlots.l, yBase.l, ySlots.l, borderTag.l}
+SHARED sourceWindow
+  ;-- creates an arrow button in the window border with the size of its image
+  ;-- position relative to the bottom right corner:
+  ;--   RelRight  = -xBase - xSlots * width  + 1
+  ;--   RelBottom = -yBase - ySlots * height + 1
+  ;-- borderTag: #GA_RightBorder or #GA_BottomBorder
+  bw.l = 0 : bh.l = 0
+  If image
+    GetAttr_ #IA_Width ,image,&bw
+    GetAttr_ #IA_Height,image,&bh
+  EndIf
+  prevTag.l = #GA_Previous
+  If prevGadget = 0 Then prevTag = #TAG_IGNORE                   ; first gadget: no predecessor
+
+  Function Return NewObjectA_(0,"buttongclass",Tags(@@
+    prevTag          ,prevGadget,@@
+    #GA_ID           ,gadgetID,@@
+    #GA_RelRight     ,-xBase - xSlots * bw + 1,@@
+    #GA_RelBottom    ,-yBase - ySlots * bh + 1,@@
+    #GA_Width        ,bw,@@
+    #GA_Height       ,bh,@@
+    #GA_Immediate    ,True,@@
+    #GA_RelVerify    ,True,@@
+    #GA_DrawInfo     ,sourceWindow\drawinfo,@@
+    #GA_GZZGadget    ,True,@@
+    borderTag        ,True,@@
+    #GA_Image        ,image,@@
+    #TAG_END         ,0))
+End Function
+
+
 .create_sourcewindow:
   If sourceWindow\WinWidth < 32 Then sourceWindow\WinWidth = ped\screen\Width - sourceWindow\WinLeft - 1
   If sourceWindow\WinHeight < 32 Then sourceWindow\WinHeight = ped\screen\Height - sourceWindow\WinTop - 1
@@ -12438,53 +12452,12 @@ Return
     sizeh = 10
   EndIf
 
-  *darrowimage = NewObjectA_(0,"sysiclass",Tags(#SYSIA_Which,#DOWNIMAGE,@@
-    #SYSIA_Size     ,syssize,@@
-    #SYSIA_DrawInfo ,sourceWindow\drawinfo,@@
-    #TAG_END        ,0))
-  If (*darrowimage)
-    GetAttr_ #IA_Width ,*darrowimage, &w
-    GetAttr_ #IA_Height,*darrowimage, &h
-  EndIf
-
-  *darrowbutton = NewObjectA_(0,"buttongclass",Tags(#GA_ID,#GID_DARROW,@@
-    #GA_RelRight    ,-w+1,@@
-    #GA_RelBottom   ,-sizeh-h+1,@@
-    #GA_Width       ,w,@@
-    #GA_Height      ,h,@@
-    #GA_Immediate   ,True,@@
-    #GA_RelVerify   ,True,@@
-    #GA_DrawInfo    ,sourceWindow\drawinfo,@@
-    #GA_GZZGadget   ,True,@@
-    #GA_RightBorder ,True,@@
-    #GA_Image       ,*darrowimage,@@
-    #TAG_END        ,0))
-
-  *uarrowimage = NewObjectA_(0,"sysiclass",Tags(@@
-    #SYSIA_Which    ,#UPIMAGE,@@
-    #SYSIA_Size     ,syssize,@@
-    #SYSIA_DrawInfo ,sourceWindow\drawinfo,@@
-    #TAG_END        ,0))
-
-  If (*uarrowimage)
-    GetAttr_ #IA_Width ,*uarrowimage,&w
-    GetAttr_ #IA_Height,*uarrowimage,&h
-  EndIf
-
-  *uarrowbutton = NewObjectA_(0,"buttongclass",Tags(@@
-    #GA_Previous    ,*darrowbutton,@@
-    #GA_ID          ,#GID_UARROW,@@
-    #GA_RelRight    ,-w+1,@@
-    #GA_RelBottom   ,-sizeh-h-h+1,@@
-    #GA_Width       ,w,@@
-    #GA_Height      ,h,@@
-    #GA_Immediate   ,True,@@
-    #GA_RelVerify   ,True,@@
-    #GA_DrawInfo    ,sourceWindow\drawinfo,@@
-    #GA_GZZGadget   ,True,@@
-    #GA_RightBorder ,True,@@
-    #GA_Image       ,*uarrowimage,@@
-    #TAG_END        ,0))
+  ;-- arrow buttons of the vertical scroller (right border)
+  *darrowimage  = PED_NewSysImage{#DOWNIMAGE, syssize}
+  *darrowbutton = PED_NewArrowButton{*darrowimage, #GID_DARROW, 0, 0, 1, sizeh, 1, #GA_RightBorder}
+  *uarrowimage  = PED_NewSysImage{#UPIMAGE, syssize}
+  *uarrowbutton = PED_NewArrowButton{*uarrowimage, #GID_UARROW, *darrowbutton, 0, 1, sizeh, 2, #GA_RightBorder}
+  If *uarrowimage Then GetAttr_ #IA_Height,*uarrowimage,&h      ; h is needed for the vertical scroller
 
   barh = ped\screen\WBorTop+ped\screen\RastPort\TxHeight+2
 
@@ -12507,57 +12480,12 @@ Return
     #PGA_Visible    ,1,@@
     #TAG_END        ,0))
 
-  *rarrowimage = NewObjectA_(0,"sysiclass",Tags(@@
-    #SYSIA_Which    ,#RIGHTIMAGE,@@
-    #SYSIA_Size     ,syssize,@@
-    #SYSIA_DrawInfo ,sourceWindow\drawinfo,@@
-    #TAG_END        ,0))
-
-  If (*rarrowimage)
-    GetAttr_ #IA_Width ,*rarrowimage,&w
-    GetAttr_ #IA_Height,*rarrowimage,&h
-  EndIf
-
-  *rarrowbutton = NewObjectA_(0,"buttongclass",Tags(@@
-    #GA_Previous     ,sourceWindow\vertiprop,@@
-    #GA_ID           ,#GID_RARROW,@@
-    #GA_RelRight     ,-sizew-w+1,@@
-    #GA_RelBottom    ,-h+1,@@
-    #GA_Width        ,w,@@
-    #GA_Height       ,h,@@
-    #GA_Immediate    ,True,@@
-    #GA_RelVerify    ,True,@@
-    #GA_DrawInfo     ,sourceWindow\drawinfo,@@
-    #GA_GZZGadget    ,True,@@
-    #GA_BottomBorder ,True,@@
-    #GA_Image        ,*rarrowimage,@@
-    #TAG_END         ,0))
-
-  *larrowimage = NewObjectA_(0,"sysiclass",Tags(@@
-    #SYSIA_Which    ,#LEFTIMAGE,@@
-    #SYSIA_Size     ,syssize,@@
-    #SYSIA_DrawInfo ,sourceWindow\drawinfo,@@
-    #TAG_END        ,0))
-
-  If (*larrowimage)
-    GetAttr_ #IA_Width ,*larrowimage,&w
-    GetAttr_ #IA_Height,*larrowimage,&h
-  EndIf
-
-  *larrowbutton = NewObjectA_(0,"buttongclass",Tags(@@
-    #GA_Previous     ,*rarrowbutton,@@
-    #GA_ID           ,#GID_LARROW,@@
-    #GA_RelRight     ,-sizew-w-w+1,@@
-    #GA_RelBottom    ,-h+1,@@
-    #GA_Width        ,w,@@
-    #GA_Height       ,h,@@
-    #GA_Immediate    ,True,@@
-    #GA_RelVerify    ,True,@@
-    #GA_DrawInfo     ,sourceWindow\drawinfo,@@
-    #GA_GZZGadget    ,True,@@
-    #GA_BottomBorder ,True,@@
-    #GA_Image        ,*larrowimage,@@
-    #TAG_END         ,0))
+  ;-- arrow buttons of the horizontal scroller (bottom border)
+  *rarrowimage  = PED_NewSysImage{#RIGHTIMAGE, syssize}
+  *rarrowbutton = PED_NewArrowButton{*rarrowimage, #GID_RARROW, sourceWindow\vertiprop, sizew, 1, 0, 1, #GA_BottomBorder}
+  *larrowimage  = PED_NewSysImage{#LEFTIMAGE, syssize}
+  *larrowbutton = PED_NewArrowButton{*larrowimage, #GID_LARROW, *rarrowbutton, sizew, 2, 0, 1, #GA_BottomBorder}
+  If *larrowimage Then GetAttr_ #IA_Width,*larrowimage,&w       ; w is needed for the horizontal scroller
 
   sourceWindow\horizprop = NewObjectA_(0,"propgclass",Tags(@@
     #GA_Previous     ,*larrowbutton,@@
