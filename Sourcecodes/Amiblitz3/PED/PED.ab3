@@ -14,7 +14,7 @@
 ; MakeSmallest    = 1
 ; FuncOptimize    = 1
 ; Version         = 3.14.0
-; NumberOfBuilds  = 3663
+; NumberOfBuilds  = 3665
 ; 
 ; Debugger
 ; -------------------------------------------------------
@@ -30,8 +30,8 @@
 ; 
 ; Editor
 ; -------------------------------------------------------
-; CursorLine      = 11963
-; CursorColumn    = 18
+; CursorLine      = 3566
+; CursorColumn    = 23
 ; LabelSearch     = "PED_detokenizetextas"
 ; LabelRemark     = 0
 ; LabelAll        = 1
@@ -252,6 +252,8 @@ DEBUG
 #MENU_LASTSOURCE5         = $0000007C
 #MENU_LASTSOURCE6         = $0000007D
 #MENU_TEMPLATE            = $00000200
+#MENU_THEMES              = $0000021F      ; menu item "Theme" (only has sub items)
+#MENU_THEME               = $00000220      ; sub items: + 0 = none, + n = theme n (up to #MAX_THEMES-1)
 
 ;/* Edit */
 #MENU_CUT                 = $000000C9
@@ -351,6 +353,7 @@ DEFTYPE.l *varbase
 XINCLUDE "v43+.definitions.ab3"                           ; for MouseWheel support  tomsmart1
 XINCLUDE "dos.include.ab3"
 XINCLUDE "file.include.ab3"
+XINCLUDE "file_config.include.ab3"                        ; NAME=value files, used for the color themes
 XINCLUDE "asl.include.ab3"
 XINCLUDE "clipboard2.include.ab3"
 XINCLUDE "vvblank.include.ab3"
@@ -560,6 +563,8 @@ NEWTYPE.pedconfig
   utillibFile.s
   oslibFile.s
   cslibFile.s
+
+  themeName.s                   ; color theme (tooltype THEME), "" = none
 
 End NEWTYPE
 DEFTYPE.pedconfig pedconfig
@@ -867,6 +872,189 @@ Dim AB3Pen.w(#MAX_AB3Pens)
 Dim AB3RGB.l(#MAX_AB3Pens)
 Dim AB3RGB_temp.l(#MAX_AB3Pens)
 AB3RGB_copytemp.l = 0           ; added for temporary copy of the select color  tomsmart1
+
+;-- color table: tooltype/theme name and default value for every color index ("" = not used)
+Dim AB3ColName.s(#MAX_AB3Pens)
+Dim AB3ColDef.l(#MAX_AB3Pens)
+Dim AB3RGB_ref.l(#MAX_AB3Pens)  ; colors of the current theme, to find the changed colors when saving
+
+;-- color themes: files <systemDir>/Themes/<name>.theme with NAME=$RRGGBB lines
+#MAX_THEMES = 31                ; at most 30 themes: a menu item can have only 32 sub items (none + bar + themes)
+Dim themeNames.s(#MAX_THEMES)   ; entry 0 = no theme
+
+#THEME_TO_RGB  = 0              ; targets of PED_LoadTheme
+#THEME_TO_TEMP = 1
+#THEME_TO_REF  = 2
+
+Statement PED_DefColor{idx.w, name.s, def.l}
+SHARED AB3ColName(), AB3ColDef()
+  AB3ColName(idx) = name
+  AB3ColDef(idx)  = def
+End Statement
+
+Statement PED_InitColorTable{}
+  ;-- the only place where the colors are listed: names of the tooltypes/theme entries and
+  ;-- the default colors (= theme "Light")
+  PED_DefColor{#AB3_ctoken            , "TOKENCOLOR"       , $646BD7}
+  PED_DefColor{#AB3_cfunction         , "FUNCTIONCOLOR"    , $396635}
+  PED_DefColor{#AB3_cconstant         , "CONSTANTCOLOR"    , $8C338A}
+  PED_DefColor{#AB3_cnewtype          , "NEWTYPECOLOR"     , $153492}
+  PED_DefColor{#AB3_cstring           , "STRINGCOLOR"      , $7D8A83}
+  PED_DefColor{#AB3_cmacro            , "MACROCOLOR"       , $CB3817}
+  PED_DefColor{#AB3_cother            , "OTHERCOLOR"       , $000000}
+  PED_DefColor{#AB3_cremarkforeground , "REMARKFORG"       , $6A9A66}
+  PED_DefColor{#AB3_cremarkbackground , "REMARKBACKG"      , $F9F9F9}
+  PED_DefColor{#AB3_ctokenbackground  , "TOKENBACKPEN"     , $FFFFFF}
+  PED_DefColor{#AB3_cbackground       , "BACKGROUNDCOLOR"  , $FFFFFF}
+  PED_DefColor{#AB3_cclassic          , "CLASSICCOLOR"     , $FF0500}
+  PED_DefColor{#AB3_screenback        , "SCREENBACKCOLOR"  , $C8C8C8}
+  PED_DefColor{#AB3_screentext        , "SCREENTEXTCOLOR"  , $000000}
+  PED_DefColor{#AB3_screenshine       , "SCREENSHINECOLOR" , $FFFFFF}
+  PED_DefColor{#AB3_screenfill        , "SCREENFILLCOLOR"  , $6E94E2}
+End Statement
+
+Statement PED_SetDefaultColors{target.b}
+SHARED AB3RGB(), AB3RGB_temp(), AB3RGB_ref(), AB3ColName(), AB3ColDef()
+  ;-- sets all colors of the target (#THEME_TO_...) to the default colors
+  For i.w = 0 To #MAX_AB3Pens - 1
+    If AB3ColName(i) <> ""
+      Select target
+        Case #THEME_TO_RGB  : AB3RGB(i)      = AB3ColDef(i)
+        Case #THEME_TO_TEMP : AB3RGB_temp(i) = AB3ColDef(i)
+        Case #THEME_TO_REF  : AB3RGB_ref(i)  = AB3ColDef(i)
+      End Select
+    EndIf
+  Next i
+End Statement
+
+Function.b PED_LoadTheme{themeName.s, target.b}
+SHARED pedconfig, AB3RGB(), AB3RGB_temp(), AB3RGB_ref(), AB3ColName(), AB3ColDef()
+  ;-- reads the color theme <systemDir>/Themes/<themeName>.theme into the target (#THEME_TO_...)
+  ;-- The colors of the source text are set to the default colors first (for colors missing in
+  ;-- the file). The screen colors are optional: they are only changed if they are in the file,
+  ;-- else the current (own) screen colors stay. Unknown names are ignored.
+  ;-- Returns False if the theme file could not be opened (the target is not changed then).
+  If themeName = "" Then Function Return False
+  fname.s = dos_AddPart{dos_AddPart{pedconfig\systemDir,"Themes"}, themeName + ".theme"}
+  fid.l = file_Open{fname, #file_read}
+  If fid < 0
+    !log_PrintOut{"color theme not found: " + fname, #log_warning}
+    Function Return False
+  EndIf
+
+  !log_PrintOut{"loading color theme " + fname}
+  For i.w = 0 To #AB3_screenback - 1
+    If AB3ColName(i) <> ""
+      Select target
+        Case #THEME_TO_RGB  : AB3RGB(i)      = AB3ColDef(i)
+        Case #THEME_TO_TEMP : AB3RGB_temp(i) = AB3ColDef(i)
+        Case #THEME_TO_REF  : AB3RGB_ref(i)  = AB3ColDef(i)
+      End Select
+    EndIf
+  Next i
+  Repeat
+    key.s = UCase$(config_ReadName{fid})              ; "" for empty lines and remarks
+    If key <> ""
+      value.l = config_ReadValue{}
+      For i = 0 To #MAX_AB3Pens - 1
+        If key = AB3ColName(i)
+          Select target
+            Case #THEME_TO_RGB  : AB3RGB(i)      = value
+            Case #THEME_TO_TEMP : AB3RGB_temp(i) = value
+            Case #THEME_TO_REF  : AB3RGB_ref(i)  = value
+          End Select
+        EndIf
+      Next i
+    EndIf
+  Until file_EOF{fid}
+  file_Close{fid}
+  Function Return True
+End Function
+
+Function.b PED_SaveTheme{fname.s}
+SHARED AB3RGB_temp(), AB3ColName()
+  ;-- writes the colors of the settings window (AB3RGB_temp) as a theme file
+  fid.l = file_Open{fname, #file_write}
+  If fid < 0 Then Function Return False
+  file_WriteLine{fid, "; AmiBlitz3 PED color theme"}
+  file_WriteLine{fid, "; format: NAME=$RRGGBB, the names are the same as the tooltypes of PED"}
+  file_WriteLine{fid, ""}
+  For i.w = 0 To #MAX_AB3Pens - 1
+    If AB3ColName(i) <> "" Then config_WriteHex{fid, AB3ColName(i), AB3RGB_temp(i)}
+  Next i
+  file_Close{fid}
+  Function Return True
+End Function
+
+Statement PED_LoadToolTypeColors{}
+SHARED AB3RGB(), AB3ColName()
+  ;-- default colors and the single color tooltypes (e.g. TOKENCOLOR=$646BD7) = the own colors
+  PED_SetDefaultColors{#THEME_TO_RGB}
+  For i.w = 0 To #MAX_AB3Pens - 1
+    If AB3ColName(i) <> "" Then AB3RGB(i) = dos_GetToolValue{AB3ColName(i), AB3RGB(i)}
+  Next i
+End Statement
+
+Statement PED_LoadColors{}
+SHARED pedconfig, AB3RGB(), AB3ColName()
+  ;-- the colors at startup:
+  ;--   1. the own colors: default colors and the single color tooltypes
+  ;--   2. with the tooltype THEME: the source text colors of the theme file replace the own
+  ;--      ones, the screen colors only if the theme defines them
+  PED_LoadToolTypeColors{}
+  pedconfig\themeName = dos_GetToolString{"THEME",""}
+  If pedconfig\themeName <> "" Then PED_LoadTheme{pedconfig\themeName, #THEME_TO_RGB}
+End Statement
+
+Statement PED_SaveThemeToolType{}
+SHARED pedconfig
+  ;-- writes the tooltype THEME, or disables it if no theme is used
+  If pedconfig\themeName <> ""
+    dos_SetToolState{"THEME", True}               ; a disabled entry is enabled first, so that
+    dos_SetToolString{"THEME", pedconfig\themeName}  ; dos_SetToolString replaces it
+  Else
+    dos_SetToolState{"THEME", False}
+  EndIf
+End Statement
+
+Statement PED_LoadThemeRef{themeName.s}
+SHARED AB3RGB_ref()
+  ;-- loads the colors of a theme into AB3RGB_ref: source text colors of the theme (or the
+  ;-- defaults), screen colors only if the theme defines them, else -1 (= not part of the theme)
+  PED_SetDefaultColors{#THEME_TO_REF}
+  For i.w = #AB3_screenback To #AB3_screenfill
+    AB3RGB_ref(i) = -1
+  Next i
+  If themeName <> "" Then PED_LoadTheme{themeName, #THEME_TO_REF}
+End Statement
+
+Statement PED_SaveColorToolTypes{}
+SHARED pedconfig, AB3RGB(), AB3RGB_ref(), AB3ColName(), AB3ColDef()
+  ;-- writes THEME (or disables it without theme) and the own colors that differ from the
+  ;-- default colors, the tooltypes of the other colors are disabled "(NAME=...)".
+  ;-- With a theme the colors of the theme are not written: their tooltypes are the own colors,
+  ;-- used again with theme "none". Screen colors that the theme does not define are written.
+  ;-- A disabled tooltype is enabled first, so that dos_SetToolString finds and replaces it
+  ;-- instead of adding a second entry.
+  PED_SaveThemeToolType{}
+  PED_LoadThemeRef{pedconfig\themeName}
+  For i.w = 0 To #MAX_AB3Pens - 1
+    If AB3ColName(i) <> ""
+      ownColor.b = True
+      If pedconfig\themeName <> ""
+        If (i < #AB3_screenback) OR (AB3RGB_ref(i) <> -1) Then ownColor = False   ; color of the theme
+      EndIf
+      If ownColor
+        If AB3RGB(i) <> AB3ColDef(i)
+          dos_SetToolState{AB3ColName(i), True}
+          dos_SetToolString{AB3ColName(i), "$" + Hex$(AB3RGB(i))}
+        Else
+          dos_SetToolState{AB3ColName(i), False}
+        EndIf
+      EndIf
+    EndIf
+  Next i
+End Statement
 
 
 ; --------------------------- Cursor modes -----------------------------
@@ -3501,7 +3689,7 @@ SHARED ped
   ;-- returns the length of the tokenized line at lineaddr as it is displayed, without
   ;-- creating a detokenized string (counts like PED_Detokenize2Printbuffer: token names
   ;-- from the token info table, strings and remarks are counted as they are)
-  len.w = 0
+  lineLen.w = 0
   i.l = 0
   Repeat
     curChar.b = PeekB(lineaddr + i)
@@ -3510,7 +3698,7 @@ SHARED ped
     Else
       If curChar = @";"
         ;-- remark: the rest of the line
-        While PeekB(lineaddr + i) : len + 1 : i + 1 : Wend
+        While PeekB(lineaddr + i) : lineLen + 1 : i + 1 : Wend
         curChar = 0
       Else
         If curChar BitTst 7
@@ -3519,26 +3707,28 @@ SHARED ped
           tokInfo.b = PeekB(ped\tokenInfo + _token)
           If tokInfo = 0 Then tokInfo = PED_CacheToken{_token}
           If tokInfo
-            len + (tokInfo AND $7F)
+            lineLen + (tokInfo AND $7F)
           Else
-            len + FLen(PED_GetTokenName{_token})                  ; unknown token: "????Lib"
+            lineLen + Len(PED_GetTokenName{_token})                  ; unknown token: "????Lib"
           EndIf
           i + 2
         Else
           If curChar = $22
             ;-- string: up to and including the closing quote (tokens are not possible inside)
-            len + 1 : i + 1
-            While PeekB(lineaddr + i) AND (PeekB(lineaddr + i) <> $22) : len + 1 : i + 1 : Wend
-            If PeekB(lineaddr + i) Then len + 1 : i + 1
+            lineLen + 1 : i + 1
+            While PeekB(lineaddr + i) AND (PeekB(lineaddr + i) <> $22) : lineLen + 1 : i + 1 : Wend
+            If PeekB(lineaddr + i)                                     ; the closing quote
+              lineLen + 1 : i + 1
+            EndIf
           Else
-            len + 1 : i + 1
+            lineLen + 1 : i + 1
           EndIf
         EndIf
       EndIf
     EndIf
   Until curChar = 0
-  If len > #MAX_Columns Then len = #MAX_Columns
-  Function Return len
+  If lineLen > #MAX_Columns Then lineLen = #MAX_Columns
+  Function Return lineLen
 End Function
 
 
@@ -7808,23 +7998,7 @@ MOVE.l (a7)+,A0 : PutReg A0,ptr_compilersource.l
   pedconfig\asl_h = dos_GetToolValue{"ASLREQ_H",200}
   asl_SetRequesterDims{pedconfig\asl_x,pedconfig\asl_y,pedconfig\asl_w,pedconfig\asl_h}
 
-  ; --- COLORS ---------------------------------------------
-  AB3RGB(#AB3_ctoken)            = dos_GetToolValue{"tokencolor"      ,$646bd7}
-  AB3RGB(#AB3_cfunction)         = dos_GetToolValue{"functioncolor"   ,$396635}
-  AB3RGB(#AB3_cconstant)         = dos_GetToolValue{"constantcolor"   ,$8C338A}
-  AB3RGB(#AB3_cnewtype)          = dos_GetToolValue{"newtypecolor"    ,$153492}
-  AB3RGB(#AB3_cstring)           = dos_GetToolValue{"stringcolor"     ,$7D8A83}
-  AB3RGB(#AB3_cmacro)            = dos_GetToolValue{"macrocolor"      ,$CB3817}
-  AB3RGB(#AB3_cother)            = dos_GetToolValue{"othercolor"      ,$000000}
-  AB3RGB(#AB3_cremarkforeground) = dos_GetToolValue{"remarkforg"      ,$6a9a66}
-  AB3RGB(#AB3_cremarkbackground) = dos_GetToolValue{"remarkbackg"     ,$f9f9f9}
-  AB3RGB(#AB3_ctokenbackground)  = dos_GetToolValue{"tokenbackpen"    ,$ffffff}
-  AB3RGB(#AB3_cbackground)       = dos_GetToolValue{"backgroundcolor" ,$ffffff}
-  AB3RGB(#AB3_cclassic)          = dos_GetToolValue{"classiccolor"    ,$ff0500}
-  AB3RGB(#AB3_screenback)        = dos_GetToolValue{"screenbackcolor" ,$c8c8c8}
-  AB3RGB(#AB3_screentext)        = dos_GetToolValue{"screentextcolor" ,$000000}
-  AB3RGB(#AB3_screenshine)       = dos_GetToolValue{"screenshinecolor",$FFFFFF}
-  AB3RGB(#AB3_screenfill)        = dos_GetToolValue{"screenfillcolor" ,$6e94e2}
+  ; --- COLORS: loaded by PED_LoadColors after the directories (the themes are in systemDir)
 
   ; --- SCREEN ---------------------------------------------
   pedconfig\screen_modeID  = dos_GetToolValue{"SCREEN_ID"     ,0}
@@ -7868,6 +8042,10 @@ MOVE.l (a7)+,A0 : PutReg A0,ptr_compilersource.l
   pedconfig\mainDir      = dos_GetToolString{"ASSIGN",default_assign}
   If pedconfig\mainDir = "" Then pedconfig\mainDir = default_assign ; in case someone sets assign to ""
   pedconfig\systemDir    = dos_AddPart{pedconfig\mainDir,"System"}
+
+  ; --- COLORS: defaults, theme, single tooltypes
+  PED_InitColorTable{}
+  PED_LoadColors{}
   pedconfig\blitzlibDir  = dos_AddPart{pedconfig\mainDir,"Blitzlibs"}
   pedconfig\lastSourceFile     = dos_GetToolString{"last_source",""}
 
@@ -8315,6 +8493,9 @@ Return
  For i.l = 0 To (#MAX_AB3Pens-1) ; relaced wrong 24 by #Max_AB3Pens -1, -1 because 0 to 23  tomsmart1
   AB3RGB_temp(i) = AB3RGB(i)
  Next i
+
+ ;-- color theme (chosen in the menu Project/Theme), it is dropped if its colors are changed
+ newThemeName.s = pedconfig\themeName
 
  ;-- init gadgets
  If pedconfig\auto_format       Then WZPrint "SET_AUTO_FORMAT"        ,On
@@ -8916,6 +9097,25 @@ Return
 
 
    ; update colors
+   ;-- a theme is only kept if its colors were not changed, changed colors are saved as
+   ;-- single tooltypes without theme (or with "save as theme" as a new theme)
+   If newThemeName <> ""
+     If dos_Exist{dos_AddPart{dos_AddPart{pedconfig\systemDir,"Themes"}, newThemeName + ".theme"}}
+       PED_LoadThemeRef{newThemeName}
+       For i = 0 To (#MAX_AB3Pens-1)
+         If (AB3ColName(i) <> "") AND (AB3RGB_ref(i) <> -1)         ; -1: screen color not in the theme
+           If AB3RGB_temp(i) <> AB3RGB_ref(i) Then newThemeName = ""
+         EndIf
+       Next i
+     Else
+       newThemeName = ""
+     EndIf
+     If newThemeName = ""
+       !log_PrintOut{"colors of the theme changed, the theme is not used any more"}
+     EndIf
+   EndIf
+   If pedconfig\themeName <> newThemeName Then rebuild_menu = True   ; update the menu Project/Theme
+   pedconfig\themeName = newThemeName
    If update_colors = True
      For i = 0 To (#MAX_AB3Pens-1) ; relaced wrong 24 by #Max_AB3Pens -1, -1 because 0 to 23  tomsmart1
        AB3RGB(i) = AB3RGB_temp(i)
@@ -9015,6 +9215,86 @@ Statement UpdateColorBox{*rp.RastPort, *gad.Gadget, width.w, boxcolor.w, boxpen.
   Draw_ *rp, boxx, boxh
   Draw_ *rp, boxx, boxy
 End Statement
+
+.scan_themes:
+  ;-- fills themeNames() with the themes in <systemDir>/Themes (sorted, entry 0 = none),
+  ;-- themeCount = number of entries incl. none, themeSel = entry of pedconfig\themeName
+  themeCount.w = 1 : themeNames(0) = ""
+  themeSel.w = 0
+  themeDir.s = dos_AddPart{pedconfig\systemDir,"Themes"}
+  Repeat
+    themeFile.s = dos_ScanDir{themeDir, "#?.theme", #dos_scan_files|#dos_scan_sorted}
+    If (themeFile <> "") AND (themeCount < #MAX_THEMES)
+      themeName.s = dos_FilePart{themeFile}
+      themeName = Left$(themeName, FLen(themeName) - 6)       ; without ".theme"
+      themeNames(themeCount) = themeName
+      If LCase$(themeName) = LCase$(pedconfig\themeName) Then themeSel = themeCount
+      themeCount + 1
+    EndIf
+  Until themeFile = ""                                        ; scan to the end, dos_ScanDir resets then
+Return
+
+
+.select_theme:
+  ;-- menu Project/Theme: 0 = none (the own colors of the tooltypes), n = theme n of themeNames()
+  ti.w = ped\selectedMenuItem - #MENU_THEME
+  If (ti < 0) OR (ti >= themeCount) Then Return
+
+  ;-- remember the screen colors: if they change, the GUI has to be rebuilt
+  For i.l = #AB3_screenback To #AB3_screenfill
+    AB3RGB_temp(i) = AB3RGB(i)
+  Next i
+
+  ;-- the own colors, then the theme (source text colors and the screen colors it defines)
+  PED_LoadToolTypeColors{}
+  If ti = 0
+    pedconfig\themeName = ""
+  Else
+    pedconfig\themeName = themeNames(ti)
+    PED_LoadTheme{pedconfig\themeName, #THEME_TO_RGB}
+  EndIf
+  !log_PrintOut{"color theme: [" + pedconfig\themeName + "]"}
+
+  ;-- store the choice in the icon
+  If ped\AbDiscObject
+    PED_SaveThemeToolType{}
+    dos_FlushToolTypes{}
+  EndIf
+
+  ;-- use the new colors
+  theme_rebuild.b = False
+  If pedconfig\use_wbscreen = False
+    For i = #AB3_screenback To #AB3_screenfill
+      If AB3RGB_temp(i) <> AB3RGB(i) Then theme_rebuild = True
+    Next i
+  EndIf
+  If theme_rebuild
+    !log_PrintOut{"screen colors changed, rebuilding the gui..."}
+    Gosub close_gui
+    Gosub open_sourcefonts
+    Gosub open_gui                                           ; builds the menus again
+  Else
+    Gosub set_storedcolors
+    PED_RedrawSource{}
+    Gosub update_thememenu
+  EndIf
+Return
+
+
+.update_thememenu:
+  ;-- sets the check mark of the menu Project/Theme to pedconfig\themeName
+  If ped\menuStrip
+    For ti = 0 To themeCount - 1
+      If ti = 0 Then themeSub.w = 0 Else themeSub = ti + 1     ; sub item 1 is the bar
+      If LCase$(themeNames(ti)) = LCase$(pedconfig\themeName)
+        GTSetMenuChecked 0,0,3,themeSub,On
+      Else
+        GTSetMenuChecked 0,0,3,themeSub,Off
+      EndIf
+    Next ti
+  EndIf
+Return
+
 
 .update_colorboxes:
   If WZInput("SET_PAGES") = 3
@@ -9121,23 +9401,8 @@ Return
    If ped\AbDiscObject
       !log_PrintOut{"saving tooltypes to disk object"}
 
-       ; -- save colors 
-       dos_SetToolString{"FUNCTIONCOLOR"   ,"$" + Hex$(AB3RGB(#AB3_cfunction))}
-       dos_SetToolString{"MACROCOLOR"      ,"$" + Hex$(AB3RGB(#AB3_cmacro))}
-       dos_SetToolString{"STRINGCOLOR"     ,"$" + Hex$(AB3RGB(#AB3_cstring))}
-       dos_SetToolString{"NEWTYPECOLOR"    ,"$" + Hex$(AB3RGB(#AB3_cnewtype))}
-       dos_SetToolString{"CONSTANTCOLOR"   ,"$" + Hex$(AB3RGB(#AB3_cconstant))}
-       dos_SetToolString{"REMARKFORG"      ,"$" + Hex$(AB3RGB(#AB3_cremarkforeground))}
-       dos_SetToolString{"REMARKBACKG"     ,"$" + Hex$(AB3RGB(#AB3_cremarkbackground))}
-       dos_SetToolString{"TOKENCOLOR"      ,"$" + Hex$(AB3RGB(#AB3_ctoken))}
-       dos_SetToolString{"TOKENBACKPEN"    ,"$" + Hex$(AB3RGB(#AB3_ctokenbackground))}
-       dos_SetToolString{"BACKGROUNDCOLOR" ,"$" + Hex$(AB3RGB(#AB3_cbackground))}
-       dos_SetToolString{"OTHERCOLOR"      ,"$" + Hex$(AB3RGB(#AB3_cother))}
-       dos_SetToolString{"CLASSICCOLOR"    ,"$" + Hex$(AB3RGB(#AB3_cclassic))}
-       dos_SetToolString{"screenbackcolor" ,"$" + Hex$(AB3RGB(#AB3_screenback))}
-       dos_SetToolString{"screentextcolor" ,"$" + Hex$(AB3RGB(#AB3_screentext))}
-       dos_SetToolString{"screenshinecolor","$" + Hex$(AB3RGB(#AB3_screenshine))}
-       dos_SetToolString{"screenfillcolor" ,"$" + Hex$(AB3RGB(#AB3_screenfill))}
+       ; -- save colors: tooltype THEME and the colors that differ from the theme
+       PED_SaveColorToolTypes{}
 
        ; save Screen settings
        dos_SetToolSwitch{"USE_WBSCREEN"    ,pedconfig\use_wbscreen}  ;-WZInput("SET_USEWB")}
@@ -10737,6 +11002,12 @@ Return
   If ped\selectedMenuItem >= #MENU_TEMPLATE AND ped\selectedMenuItem<#MENU_TEMPLATE+#MAX_MENUTEMPLATES
     Gosub load_template
     PED_UpdateStatusArea{#STATUS_SCROLLERS}
+    Return
+  EndIf
+
+  ;-- handle the color themes (menu Project/Theme)
+  If (ped\selectedMenuItem >= #MENU_THEME) AND (ped\selectedMenuItem < #MENU_THEME + #MAX_THEMES)
+    Gosub select_theme
     Return
   EndIf
 
@@ -14524,17 +14795,34 @@ Return
    GTSubItem  0,0,0,2,0,!TRANS{"Set autolayout 1"            },""          ,0,#MENU_GETLAYOUT1
    GTSubItem  0,0,0,2,1,!TRANS{"Set autolayout 2"            },""          ,0,#MENU_GETLAYOUT2
    GTSubItem  0,0,0,2,2,!TRANS{"Set autolayout 3"            },""          ,0,#MENU_GETLAYOUT3
-   GTMenuItem  0,0,0, 3,!TRANS{"Menu Edit..."                },""          ,0,#MENU_CUSTOMEDIT       ; entry moved to Project menu  tomsmart1
-   GTMenuItem  0,0,0, 4
-   GTMenuItem  0,0,0, 5,!TRANS{"Open WB"                     },""          ,0,#MENU_OPENWORKBENCH
-   GTMenuItem  0,0,0, 6,!TRANS{"Close WB"                    },""          ,0,#MENU_CLOSEWORKBENCH
-   GTMenuItem  0,0,0, 7,!TRANS{"Open Shell"                  },""          ,0,#MENU_OPENSHELL
-   GTMenuItem  0,0,0, 8,!TRANS{"Calculator"                  },"K"         ,0,#MENU_CALCULATOR
-   GTMenuItem  0,0,0, 9
-   GTMenuItem  0,0,0,10,!TRANS{"About AmiBlitz3"             },""          ,0,#MENU_ABOUT
-   GTMenuItem  0,0,0,11
-   GTMenuItem  0,0,0,12,!TRANS{"Iconify"                     },""          ,0,#MENU_ICONIFY
-   GTMenuItem  0,0,0,13,!TRANS{"Quit"                        },"Q"         ,0,#MENU_QUIT
+
+   ;-- color themes: "none" (the own colors), a bar and the themes in <systemDir>/Themes,
+   ;-- as radio items (flags: $1 = CHECKIT, $100 = CHECKED, mutual exclude = all other entries)
+   Gosub scan_themes
+   themeAll.l = 1                                           ; sub item 0 (none)
+   For ti.w = 1 To themeCount - 1
+     themeAll + (1 LSL (ti + 1))                            ; sub item ti + 1 (sub item 1 is the bar)
+   Next ti
+   GTMenuItem  0,0,0, 3,!TRANS{"Theme"                       },""          ,0,#MENU_THEMES
+   If themeSel = 0 Then themeFlags.w = $101 Else themeFlags = $1
+   GTSubItem  0,themeFlags,0,3,0,!TRANS{"none"},"",themeAll - 1,#MENU_THEME
+   GTSubItem  0,0,0,3,1
+   For ti = 1 To themeCount - 1
+     If ti = themeSel Then themeFlags = $101 Else themeFlags = $1
+     GTSubItem  0,themeFlags,0,3,ti + 1,themeNames(ti),"",themeAll - (1 LSL (ti + 1)),#MENU_THEME + ti
+   Next ti
+
+   GTMenuItem  0,0,0, 4,!TRANS{"Menu Edit..."                },""          ,0,#MENU_CUSTOMEDIT       ; entry moved to Project menu  tomsmart1
+   GTMenuItem  0,0,0, 5
+   GTMenuItem  0,0,0, 6,!TRANS{"Open WB"                     },""          ,0,#MENU_OPENWORKBENCH
+   GTMenuItem  0,0,0, 7,!TRANS{"Close WB"                    },""          ,0,#MENU_CLOSEWORKBENCH
+   GTMenuItem  0,0,0, 8,!TRANS{"Open Shell"                  },""          ,0,#MENU_OPENSHELL
+   GTMenuItem  0,0,0, 9,!TRANS{"Calculator"                  },"K"         ,0,#MENU_CALCULATOR
+   GTMenuItem  0,0,0,10
+   GTMenuItem  0,0,0,11,!TRANS{"About AmiBlitz3"             },""          ,0,#MENU_ABOUT
+   GTMenuItem  0,0,0,12
+   GTMenuItem  0,0,0,13,!TRANS{"Iconify"                     },""          ,0,#MENU_ICONIFY
+   GTMenuItem  0,0,0,14,!TRANS{"Quit"                        },"Q"         ,0,#MENU_QUIT
 
   GTMenuTitle    0,1,   !TRANS{"Source File"                 }
    GTMenuItem  0,0,1, 0,!TRANS{"New..."                      },""          ,0,#MENU_NEW
