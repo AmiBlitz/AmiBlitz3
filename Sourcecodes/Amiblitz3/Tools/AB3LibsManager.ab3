@@ -370,6 +370,109 @@ SHARED currentLib
 End Function
 
 
+;-- Patches every reference to oldnum inside the token table of a blitzlib to newnum.
+;-- A blitzlib refers to library numbers (including its own) in:
+;--   - os-call tokens (type 6): dc.w libnum  -> lib that holds the library base
+;--   - nullsubs and the "needed libraries" list of commands: dc.w libnum,register
+;--   - the init and finish routine descriptors of the lib header (same layout)
+;-- When only the header number at offset 36 is changed, these references still
+;-- point to the old number, which leads to "Token not found: $<oldnum>" or,
+;-- worse, to the library base of a different lib that now uses the old number.
+;-- Returns the number of patched references.
+Function.l blitzlib_patchLibRefs{ptr_mem.l, oldnum.w, newnum.w}
+  If ptr_mem = 0 Then Function Return 0
+  If oldnum = newnum Then Function Return 0
+
+  patched.l = 0
+  If Peek.w(ptr_mem + 32) = $7000 AND Peek.w(ptr_mem + 34) = $4e75
+    exitcode.w = -1 ; blitzlib or systemlib
+  Else
+    exitcode.w = 0  ; oslib
+  EndIf
+
+  ; end of the code hunk: hunk data starts at +32, its size (in longs) is at +28
+  ptr_end.l = ptr_mem + 32 + ((Peek.l(ptr_mem + 28) AND $3FFFFFFF) LSL 2)
+
+  token_offset.l = ptr_mem + 80
+  end_of_lib.b   = False
+  Repeat
+    token_type.w = Peek.w(token_offset)
+    token_offset + 6
+
+    Select token_type
+      Case -1 ; end of lib
+        end_of_lib = True
+
+      Case 0  ; nullsub: dc.w libnum,register ... dc.w 0, followed by 3 pointers
+        While Peek.w(token_offset) <> 0
+          If Peek.w(token_offset) = oldnum
+            Poke.w token_offset, newnum : patched + 1
+          EndIf
+          token_offset + 4
+        Wend
+        token_offset + 2 + 12
+
+      Case 6  ; os library call: dc.w libnum, dc.w LVO, register bytes, ...
+        If Peek.w(token_offset) = oldnum
+          Poke.w token_offset, newnum : patched + 1
+        EndIf
+        token_offset + 4
+        If token_offset AND 1 Then token_offset + 1
+        While Peek.l(token_offset) <> 0
+          token_offset + 2
+        Wend
+        While Peek.b(token_offset) = 0
+          token_offset + 2
+        Wend
+
+      Case 8  ; dumtoken
+        token_offset + 6
+
+      Default ; standard command, one or more variants terminated by dc.w -1
+        Repeat
+          token_arguments.w = Peek.w(token_offset) & $FF
+          token_offset + 2 + token_arguments
+          If token_offset AND 1 Then token_offset + 1
+          While Peek.w(token_offset) <> 0
+            If Peek.w(token_offset) = oldnum
+              Poke.w token_offset, newnum : patched + 1
+            EndIf
+            token_offset + 4
+          Wend
+          token_offset + 2 + 12
+        Until (Peek.w(token_offset) = -1) OR (token_offset >= ptr_end)
+        token_offset + 2 + 4 + 2
+    End Select
+
+    If NOT end_of_lib
+      If token_type <> 0
+        token_offset + Len(Peek$(token_offset)) + 1 ; token name
+        token_offset + Len(Peek$(token_offset)) + 1 ; help string
+        If token_offset AND 1 Then token_offset + 1
+      EndIf
+      If Peek.w(token_offset) = exitcode Then end_of_lib = True
+    EndIf
+  Until end_of_lib OR (token_offset >= ptr_end)
+
+  ;-- init ($16) and finish ($1C) routine descriptors of the lib header (header = +32):
+  ;-- dc.w 0,0,0 / dc.w libnum,register ... dc.w 0 / 3 pointers
+  ;-- e.g. the finish routine of an os lib needs its own library base for CloseLibrary
+  For field.w = $16 To $1C Step 6
+    rel.l = Peek.l(ptr_mem + 32 + field)
+    If rel <> 0
+      desc_offset.l = ptr_mem + 32 + rel + 6
+      While Peek.w(desc_offset) <> 0
+        If Peek.w(desc_offset) = oldnum
+          Poke.w desc_offset, newnum : patched + 1
+        EndIf
+        desc_offset + 4
+      Wend
+    EndIf
+  Next
+
+  Function Return patched
+End Function
+
 Function.b blitzlib_changeNumber{newnumber.w}
 SHARED currentLib
   If newnumber < 1 OR newnumber > 255
@@ -378,7 +481,11 @@ SHARED currentLib
   EndIf
 
   If currentLib\memptr
-    currentLib\number = newnumber
+    ;-- the token table still contains references to the old number
+    ;-- (e.g. os-call tokens fetch their library base from it), patch them too
+    oldnumber.w = Peek.w(currentLib\memptr + 36)
+    patched.l   = blitzlib_patchLibRefs{currentLib\memptr, oldnumber, newnumber}
+    log_Print{"changed lib #" + Str$(oldnumber) + " to #" + Str$(newnumber) + ", patched " + Str$(patched) + " internal references"}
     Poke.w currentLib\memptr + 36, newnumber
     currentLib\number = newnumber
     Function Return True
