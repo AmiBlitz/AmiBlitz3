@@ -32,6 +32,16 @@ Try the following sources:
 [various documentation about AmiBlitz3 (outdated)](https://www.amiblitz.de) \
 [additional information and fora](https://www.amiforce.de) \
 
+## License:
+AmiBlitz3 and PED are released under the [GNU General Public License, version 2 or later](LICENSE.txt),
+with the [AmiBlitz3 Runtime Exception](RUNTIME-EXCEPTION.txt):
+
+`SPDX-License-Identifier: GPL-2.0-or-later WITH AdditionRef-AmiBlitz3-Runtime-Exception`
+
+You are free to release anything you create with AmiBlitz3 under any license you wish.
+The runtime code and libraries that are linked into your programs do not restrict this.
+Libraries and tools that come with their own license remain under that license.
+
 ## Do you want to support me?
 Its easy, just buy me a coffee: [<img src="../../assets/36992035/8f0985f2-4fab-47cb-a2f3-778cd51a8ec1" width=150 height=40 style="margin: 5px"/>](https://www.buymeacoffee.com/honitos)
 [<img src="../../assets/36992035/971249ac-88ef-4999-b970-87db51584356" width=150 height=40 style="margin: 5px"/>](https://paypal.me/honitos)
